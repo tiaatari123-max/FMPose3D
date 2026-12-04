@@ -1,0 +1,125 @@
+name: Extract Running Kinematics Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  extract-kinematics:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas openpyxl
+
+      - name: Retrieve existing pose results
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-pose-results
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47389895769
+          path: pose_results
+
+      - name: Extract 3D joint coordinates
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+
+          files = sorted(Path("pose_results").rglob("*_3D.npz"))
+
+          print("3D pose files found:", len(files))
+
+          if len(files) != 484:
+              raise RuntimeError("Expected 484 pose files")
+
+          joints = [
+              "Pelvis",
+              "Right Hip",
+              "Right Knee",
+              "Right Ankle",
+              "Left Hip",
+              "Left Knee",
+              "Left Ankle",
+              "Spine",
+              "Thorax",
+              "Neck",
+              "Head",
+              "Left Shoulder",
+              "Left Elbow",
+              "Left Wrist",
+              "Right Shoulder",
+              "Right Elbow",
+              "Right Wrist"
+          ]
+
+          rows = []
+
+          for file in files:
+              frame = int(file.stem.split("_")[0])
+
+              with np.load(file) as data:
+                  pose = data["pose3d"].squeeze()
+
+              if pose.shape != (17, 3):
+                  raise RuntimeError(f"Unexpected shape: {pose.shape}")
+
+              if not np.isfinite(pose).all():
+                  raise RuntimeError(f"Invalid coordinates: {file}")
+
+              for j, joint in enumerate(joints):
+                  rows.append([
+                      frame,
+                      frame / 25.0,
+                      j,
+                      joint,
+                      *pose[j]
+                  ])
+
+          df = pd.DataFrame(rows, columns=[
+              "frame",
+              "time_seconds",
+              "joint_index",
+              "joint_name",
+              "x",
+              "y",
+              "z"
+          ])
+
+          df = df.sort_values(["frame", "joint_index"])
+
+          assert df["frame"].unique().tolist() == list(range(484))
+
+          Path("results").mkdir(exist_ok=True)
+
+          df.to_csv(
+              "results/running_2_coordinates.csv",
+              index=False
+          )
+
+          df.to_excel(
+              "results/running_2_coordinates.xlsx",
+              index=False
+          )
+
+          print("Total frames:", df["frame"].nunique())
+          print("Total joints:", df["joint_index"].nunique())
+          print("Total coordinate records:", len(df))
+          print("Extraction successful")
+          PY
+
+      - name: Upload extracted coordinates
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-coordinates
+          path: results/
+          if-no-files-found: error
