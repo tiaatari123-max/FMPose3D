@@ -1,0 +1,106 @@
+name: Calculate Joint Angles Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  calculate-angles:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas openpyxl
+
+      - name: Retrieve extracted coordinates
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-coordinates
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47393602757
+          path: coordinates
+
+      - name: Calculate joint angles
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+
+          files = list(Path("coordinates").rglob("*.csv"))
+          df = None
+
+          for file in files:
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+              required = {"frame", "joint_index", "x", "y", "z"}
+              if required.issubset(candidate.columns):
+                  df = candidate
+                  break
+
+          if df is None:
+              raise RuntimeError("Compatible coordinate CSV not found")
+
+          def angle(a, b):
+              denominator = np.linalg.norm(a) * np.linalg.norm(b)
+              if denominator == 0:
+                  return np.nan
+              cosine = np.dot(a, b) / denominator
+              return np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+
+          results = []
+
+          for frame, group in df.groupby("frame"):
+              if len(group) != 17 or set(group["joint_index"]) != set(range(17)):
+                  raise RuntimeError(f"Invalid joints in frame {frame}")
+
+              p = group.set_index("joint_index")[["x", "y", "z"]].to_numpy()
+              p = group.sort_values("joint_index")[["x", "y", "z"]].to_numpy()
+
+              trunk = p[8] - p[0]
+
+              results.append({
+                  "frame": frame,
+                  "time_seconds": (frame - df["frame"].min()) / 25,
+                  "right_hip_deg": angle(-trunk, p[2] - p[1]),
+                  "left_hip_deg": angle(-trunk, p[5] - p[4]),
+                  "right_knee_deg": 180 - angle(p[1] - p[2], p[3] - p[2]),
+                  "left_knee_deg": 180 - angle(p[4] - p[5], p[6] - p[5]),
+                  "right_shoulder_deg": angle(-trunk, p[15] - p[14]),
+                  "left_shoulder_deg": angle(-trunk, p[12] - p[11]),
+                  "right_elbow_deg": 180 - angle(p[14] - p[15], p[16] - p[15]),
+                  "left_elbow_deg": 180 - angle(p[11] - p[12], p[13] - p[12]),
+                  "spine_bending_deg": angle(p[7] - p[0], p[8] - p[7]),
+                  "neck_bending_deg": angle(p[8] - p[7], p[10] - p[9])
+              })
+
+          output = pd.DataFrame(results)
+
+          if len(output) != 484:
+              raise RuntimeError("Expected 484 frames")
+
+          Path("results").mkdir(exist_ok=True)
+
+          output.to_csv("results/joint_angles_project_2.csv", index=False)
+          output.to_excel("results/joint_angles_project_2.xlsx", index=False)
+
+          print("Total frames:", len(output))
+          print("Angles calculated per frame: 10")
+          print("Joint angle calculation successful")
+          print(output.head())
+          PY
+
+      - name: Upload joint angle results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-joint-angles
+          path: results/
+          if-no-files-found: error
