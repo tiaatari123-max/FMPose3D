@@ -1,0 +1,138 @@
+name: Generate Graphs Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  generate-graphs:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas matplotlib openpyxl
+
+      - name: Retrieve joint angle results
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 47395405896
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: angle_results
+
+      - name: Generate joint angle graphs
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          df = None
+
+          for file in Path("angle_results").rglob("*.csv"):
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+
+              if "time_seconds" in candidate.columns:
+                  angles = [c for c in candidate.columns if c.endswith("_deg")]
+                  if len(angles) == 10:
+                      df = candidate
+                      break
+
+          if df is None:
+              raise RuntimeError("Joint angle CSV not found")
+
+          df = df.sort_values("time_seconds")
+
+          output = Path("graphs")
+          output.mkdir(exist_ok=True)
+
+          groups = {
+              "Knee": "knee",
+              "Hip": "hip",
+              "Shoulder": "shoulder",
+              "Elbow": "elbow"
+          }
+
+          for title, keyword in groups.items():
+              columns = [
+                  c for c in df.columns
+                  if keyword in c and c.endswith("_deg")
+              ]
+
+              if not columns:
+                  raise RuntimeError(f"No {title} angle columns found")
+
+              plt.figure(figsize=(14, 5))
+
+              for column in columns:
+                  color = "blue" if "left" in column else "red"
+
+                  plt.plot(
+                      df["time_seconds"],
+                      df[column],
+                      color=color,
+                      linewidth=1.5,
+                      label=column.replace("_deg", "").replace("_", " ").title()
+                  )
+
+              plt.title(f"Project 2 - {title} Angles During Running")
+              plt.xlabel("Time (seconds)")
+              plt.ylabel("Estimated 3D angle (degrees)")
+              plt.legend()
+              plt.grid(True, alpha=0.3)
+              plt.tight_layout()
+              plt.savefig(output / f"{keyword}_angles.png", dpi=300)
+              plt.close()
+
+          plt.figure(figsize=(14, 5))
+
+          for keyword, color in [("spine", "green"), ("neck", "purple")]:
+              columns = [
+                  c for c in df.columns
+                  if keyword in c and c.endswith("_deg")
+              ]
+
+              if not columns:
+                  raise RuntimeError(f"No {keyword} angle columns found")
+
+              for column in columns:
+                  plt.plot(
+                      df["time_seconds"],
+                      df[column],
+                      color=color,
+                      linewidth=1.5,
+                      label=column.replace("_deg", "").replace("_", " ").title()
+                  )
+
+          plt.title("Project 2 - Spine and Neck Angles During Running")
+          plt.xlabel("Time (seconds)")
+          plt.ylabel("Estimated 3D angle (degrees)")
+          plt.legend()
+          plt.grid(True, alpha=0.3)
+          plt.tight_layout()
+          plt.savefig(output / "spine_neck_angles.png", dpi=300)
+          plt.close()
+
+          print("Total frames:", len(df))
+          print("Graphs generated successfully")
+
+          for file in output.glob("*.png"):
+              print(file.name)
+          PY
+
+      - name: Upload joint angle graphs
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-graphs
+          path: graphs/
+          if-no-files-found: error
