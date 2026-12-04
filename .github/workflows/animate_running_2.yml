@@ -1,0 +1,155 @@
+name: Animate Running Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  animate-running:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas matplotlib pillow
+
+      - name: Retrieve 3D coordinates
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-coordinates
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47393602757
+          path: coordinates
+
+      - name: Generate animated 3D skeleton
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          from matplotlib.animation import FuncAnimation, PillowWriter
+
+          df = None
+
+          for file in Path("coordinates").rglob("*.csv"):
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+
+              required = {"frame", "joint_index", "x", "y", "z"}
+
+              if required.issubset(candidate.columns):
+                  df = candidate
+                  break
+
+          if df is None:
+              raise RuntimeError("Coordinate CSV not found")
+
+          poses = []
+
+          for frame, group in df.groupby("frame"):
+              if len(group) != 17 or set(group["joint_index"]) != set(range(17)):
+                  raise RuntimeError(f"Invalid joints in frame {frame}")
+
+              p = group.sort_values("joint_index")[["x", "y", "z"]].to_numpy()
+              p = p - p[0]
+              poses.append(p)
+
+          poses = np.array(poses)
+
+          if poses.shape != (484, 17, 3):
+              raise RuntimeError("Unexpected pose dimensions")
+
+          if not np.isfinite(poses).all():
+              raise RuntimeError("Invalid coordinate values")
+
+          connections = [
+              (0, 1), (1, 2), (2, 3),
+              (0, 4), (4, 5), (5, 6),
+              (0, 7), (7, 8), (8, 9), (9, 10),
+              (8, 11), (11, 12), (12, 13),
+              (8, 14), (14, 15), (15, 16)
+          ]
+
+          left = {4, 5, 6, 11, 12, 13}
+          right = {1, 2, 3, 14, 15, 16}
+
+          fig = plt.figure(figsize=(7, 7))
+          ax = fig.add_subplot(111, projection="3d")
+
+          limit = max(np.abs(poses).max() * 1.1, 0.001)
+
+          ax.set_xlim(-limit, limit)
+          ax.set_ylim(-limit, limit)
+          ax.set_zlim(-limit, limit)
+          ax.set_box_aspect((1, 1, 1))
+
+          ax.set_xlabel("X")
+          ax.set_ylabel("Y")
+          ax.set_zlabel("Z")
+
+          ax.view_init(elev=15, azim=-70)
+
+          lines = []
+
+          for a, b in connections:
+              color = "blue" if b in left else "red" if b in right else "gray"
+              line, = ax.plot([], [], [], color=color, linewidth=3)
+              lines.append(line)
+
+          joints, = ax.plot([], [], [], "ko", markersize=4)
+
+          def update(i):
+              p = poses[i]
+
+              for line, (a, b) in zip(lines, connections):
+                  line.set_data(p[[a, b], 0], p[[a, b], 1])
+                  line.set_3d_properties(p[[a, b], 2])
+
+              joints.set_data(p[:, 0], p[:, 1])
+              joints.set_3d_properties(p[:, 2])
+
+              ax.set_title(
+                  f"Running Kinematics - Project 2\n"
+                  f"Frame {i + 1}/484 | Time: {i / 25:.2f} s"
+              )
+
+              return lines + [joints]
+
+          animation = FuncAnimation(
+              fig,
+              update,
+              frames=len(poses),
+              interval=40,
+              blit=False
+          )
+
+          Path("results").mkdir(exist_ok=True)
+
+          animation.save(
+              "results/running_3d_animation_project_2.gif",
+              writer=PillowWriter(fps=25),
+              dpi=90
+          )
+
+          plt.close(fig)
+
+          print("Total animated frames:", len(poses))
+          print("Animation generated successfully")
+          PY
+
+      - name: Upload animated skeleton
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-animation
+          path: results/
+          if-no-files-found: error
