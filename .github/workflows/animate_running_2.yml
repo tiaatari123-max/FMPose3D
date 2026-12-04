@@ -97,7 +97,7 @@ jobs:
           ax.set_ylabel("Y")
           ax.set_zlabel("Z")
 
-          ax.view_init(elev=15, azim=-70)
+          ax.view_init(elev=15, azim=110)
 
           lines = []
 
