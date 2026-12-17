@@ -1,0 +1,196 @@
+name: Verify Foot Strikes Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-foot-strikes:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas matplotlib openpyxl opencv-python-headless
+
+      - name: Generate visual verification sheets
+        run: |
+          python <<'PY'
+          import cv2
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+          from pathlib import Path
+
+          base = Path("research/running_kinematics_2")
+          output = Path("gait_verification_results")
+          output.mkdir(exist_ok=True)
+
+          sheets = output / "contact_sheets"
+          sheets.mkdir(exist_ok=True)
+
+          video_path = base / "running_2_github.mp4"
+
+          video = cv2.VideoCapture(str(video_path))
+
+          if not video.isOpened():
+              raise RuntimeError("Cannot open source video")
+
+          fps = video.get(cv2.CAP_PROP_FPS)
+
+          if fps <= 0:
+              raise RuntimeError("Invalid video frame rate")
+
+          frames = []
+
+          while True:
+              success, image = video.read()
+
+              if not success:
+                  break
+
+              image = cv2.cvtColor(
+                  image, cv2.COLOR_BGR2RGB
+              )
+
+              frames.append(image)
+
+          video.release()
+
+          print(f"Video FPS: {fps}")
+          print(f"Total video frames: {len(frames)}")
+
+          coordinates = pd.read_csv(
+              base / "data/running_2_coordinates.csv"
+          )
+
+          expected = np.arange(len(frames))
+
+          observed = np.sort(
+              coordinates["frame"].unique()
+          )
+
+          if not np.array_equal(expected, observed):
+              raise ValueError(
+                  "Video and coordinate frames do not match"
+              )
+
+          angles = pd.read_csv(
+              base / "data/joint_angles_project_2.csv"
+          ).sort_values("frame")
+
+          if not np.array_equal(
+              angles["frame"].to_numpy(), expected
+          ):
+              raise ValueError(
+                  "Video and joint angle frames do not match"
+              )
+
+          if not np.allclose(
+              angles["time_seconds"].to_numpy(),
+              expected / fps,
+              atol=0.001,
+              rtol=0
+          ):
+              raise ValueError(
+                  "Video and joint angle timestamps do not match"
+              )
+
+          frames_per_sheet = 20
+
+          for start in range(
+              0, len(frames), frames_per_sheet
+          ):
+              end = min(
+                  start + frames_per_sheet,
+                  len(frames)
+              )
+
+              fig, axes = plt.subplots(
+                  5, 4, figsize=(24, 19)
+              )
+
+              axes = axes.flatten()
+
+              for ax in axes:
+                  ax.axis("off")
+
+              for i, frame_number in enumerate(
+                  range(start, end)
+              ):
+                  axes[i].imshow(frames[frame_number])
+
+                  axes[i].set_title(
+                      f"Frame {frame_number:04d} | "
+                      f"{frame_number / fps:.2f} s",
+                      fontsize=14,
+                      fontweight="bold"
+                  )
+
+              fig.suptitle(
+                  f"Project 2 - Frames "
+                  f"{start:04d} to {end - 1:04d}",
+                  fontsize=22,
+                  fontweight="bold"
+              )
+
+              fig.tight_layout(
+                  rect=[0, 0, 1, 0.96]
+              )
+
+              filename = (
+                  f"frames_{start:04d}"
+                  f"_to_{end - 1:04d}.jpg"
+              )
+
+              fig.savefig(
+                  sheets / filename,
+                  dpi=180,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+              print(f"Created {filename}")
+
+          verification = pd.DataFrame({
+              "frame": expected,
+              "time_seconds": expected / fps,
+              "right_foot_strike": "",
+              "left_foot_strike": "",
+              "notes": ""
+          })
+
+          verification.to_csv(
+              output / "foot_strike_verification.csv",
+              index=False
+          )
+
+          verification.to_excel(
+              output / "foot_strike_verification.xlsx",
+              index=False
+          )
+
+          print("Visual verification sheets complete.")
+          print("No foot strikes automatically confirmed.")
+          PY
+
+      - name: Upload verification results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-gait-verification
+          path: gait_verification_results/
