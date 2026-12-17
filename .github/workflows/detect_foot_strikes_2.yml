@@ -1,0 +1,212 @@
+name: Detect Foot Strikes Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  detect-foot-strikes:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas scipy matplotlib openpyxl opencv-python-headless
+
+      - name: Detect candidate foot strikes
+        run: |
+          python <<'PY'
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          import cv2
+
+          from scipy.signal import find_peaks, savgol_filter
+          from pathlib import Path
+
+          base = Path("research/running_kinematics_2")
+          output = Path("foot_strike_results")
+          output.mkdir(exist_ok=True)
+
+          data = pd.read_csv(
+              base / "data/running_2_coordinates.csv"
+          )
+
+          pelvis = data[data["joint_index"] == 0].set_index("frame").sort_index()
+
+          fps = 1 / np.median(
+              np.diff(pelvis["time_seconds"])
+          )
+
+          print(f"Sampling rate: {fps:.2f} FPS")
+          print(f"Total frames: {len(pelvis)}")
+
+          events = []
+          fig, axes = plt.subplots(
+              2, 1, figsize=(18, 10), sharex=True
+          )
+
+          for ax, side, index, color in [
+              (axes[0], "Right", 3, "red"),
+              (axes[1], "Left", 6, "blue")
+          ]:
+              ankle = data[
+                  data["joint_index"] == index
+              ].set_index("frame").sort_index()
+
+              if not ankle.index.equals(pelvis.index):
+                  raise ValueError("Ankle and pelvis frames do not match")
+
+              frames = ankle.index.to_numpy()
+              time = ankle["time_seconds"].to_numpy()
+
+              relative_z = (
+                  ankle["z"] - pelvis["z"]
+              ).to_numpy()
+
+              if not np.isfinite(relative_z).all():
+                  raise ValueError("Missing or invalid coordinates")
+
+              smooth_z = savgol_filter(
+                  relative_z, 5, 2
+              )
+
+              prominence = 0.10 * np.ptp(smooth_z)
+
+              peaks, properties = find_peaks(
+                  -smooth_z,
+                  distance=max(1, round(0.35 * fps)),
+                  prominence=prominence
+              )
+
+              for i, peak in enumerate(peaks):
+                  events.append({
+                      "side": side,
+                      "candidate_number": i + 1,
+                      "frame": int(frames[peak]),
+                      "time_seconds": float(time[peak]),
+                      "status": "Unverified"
+                  })
+
+              ax.plot(
+                  time, relative_z,
+                  color=color, alpha=0.25,
+                  label="Original trajectory"
+              )
+
+              ax.plot(
+                  time, smooth_z,
+                  color=color,
+                  label="Smoothed trajectory"
+              )
+
+              ax.scatter(
+                  time[peaks], smooth_z[peaks],
+                  color="black", s=25,
+                  label="Candidate foot strikes"
+              )
+
+              for peak in peaks:
+                  ax.annotate(
+                      str(frames[peak]),
+                      (time[peak], smooth_z[peak]),
+                      fontsize=7,
+                      xytext=(0, -12),
+                      textcoords="offset points"
+                  )
+
+              ax.set_title(
+                  f"{side} ankle - candidate foot strikes"
+              )
+              ax.set_ylabel("Relative vertical coordinate")
+              ax.grid(alpha=0.25)
+              ax.legend()
+
+              print(
+                  f"{side}: {len(peaks)} candidate events"
+              )
+
+          axes[-1].set_xlabel("Time (seconds)")
+
+          fig.tight_layout()
+          fig.savefig(
+              output / "foot_strike_detection.png",
+              dpi=300
+          )
+          plt.close(fig)
+
+          columns = [
+              "side", "candidate_number",
+              "frame", "time_seconds", "status"
+          ]
+
+          results = pd.DataFrame(
+              events, columns=columns
+          ).sort_values("frame")
+
+          results.to_csv(
+              output / "candidate_foot_strikes.csv",
+              index=False
+          )
+
+          results.to_excel(
+              output / "candidate_foot_strikes.xlsx",
+              index=False
+          )
+
+          preview = output / "video_frame_previews"
+          preview.mkdir(exist_ok=True)
+
+          video = cv2.VideoCapture(
+              str(base / "running_2_github.mp4")
+          )
+
+          if not video.isOpened():
+              raise RuntimeError("Could not open source video")
+
+          for event in events:
+              center = event["frame"]
+              side = event["side"]
+
+              for offset in range(-3, 4):
+                  frame = center + offset
+
+                  if frame < 0 or frame >= len(pelvis):
+                      continue
+
+                  video.set(cv2.CAP_PROP_POS_FRAMES, frame)
+                  success, image = video.read()
+
+                  if success:
+                      filename = (
+                          f"{side}_candidate_{center:04d}"
+                          f"_frame_{frame:04d}.jpg"
+                      )
+
+                      cv2.imwrite(
+                          str(preview / filename), image
+                      )
+
+          video.release()
+
+          print("Candidate foot strike detection complete.")
+          print("All events require visual verification.")
+          PY
+
+      - name: Upload foot strike results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-foot-strikes
+          path: foot_strike_results/
