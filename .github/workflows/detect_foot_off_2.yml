@@ -1,0 +1,262 @@
+name: Detect Foot Off Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  detect-foot-off:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas matplotlib opencv-python-headless openpyxl
+
+      - name: Download hip extension events
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-hip-extension-events
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 50525588687
+          path: hip_events
+
+      - name: Generate foot-off verification results
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import cv2
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          video_path = Path(
+              "research/running_kinematics_2/running_2_github.mp4"
+          )
+
+          if not video_path.exists():
+              raise RuntimeError("Project 2 video not found")
+
+          events = None
+
+          for file in Path("hip_events").rglob("*.csv"):
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+
+              required = {
+                  "side",
+                  "event_number",
+                  "frame",
+                  "time_seconds",
+                  "hip_angle_deg"
+              }
+
+              if required.issubset(candidate.columns):
+                  events = candidate
+                  break
+
+          if events is None:
+              raise RuntimeError("Hip extension event CSV not found")
+
+          cap = cv2.VideoCapture(str(video_path))
+
+          if not cap.isOpened():
+              raise RuntimeError("Unable to open Project 2 video")
+
+          fps = cap.get(cv2.CAP_PROP_FPS)
+          total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+          if abs(fps - 25) > 0.1:
+              raise RuntimeError(f"Unexpected video FPS: {fps}")
+
+          if total_frames != 484:
+              raise RuntimeError(
+                  f"Expected 484 frames, found {total_frames}"
+              )
+
+          output = Path("foot_off_results")
+          output.mkdir(exist_ok=True)
+
+          image_folder = output / "verification_images"
+          image_folder.mkdir(exist_ok=True)
+
+          frames = []
+
+          while True:
+              success, image = cap.read()
+
+              if not success:
+                  break
+
+              frames.append(
+                  cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+              )
+
+          cap.release()
+
+          if len(frames) != total_frames:
+              raise RuntimeError("Incomplete video decoding")
+
+          results = []
+
+          for _, event in events.iterrows():
+
+              side = str(event["side"]).lower()
+              event_number = int(event["event_number"])
+              extension_frame = int(event["frame"])
+
+              start = max(0, extension_frame - 10)
+              end = min(
+                  len(frames) - 1,
+                  extension_frame + 5
+              )
+
+              review_frames = list(range(start, end + 1))
+
+              fig, axes = plt.subplots(
+                  4, 4,
+                  figsize=(20, 13)
+              )
+
+              axes = axes.flatten()
+
+              for ax in axes:
+                  ax.axis("off")
+
+              for ax, frame_number in zip(
+                  axes, review_frames
+              ):
+
+                  ax.imshow(frames[frame_number])
+
+                  offset = (
+                      frame_number - extension_frame
+                  ) / fps
+
+                  title = (
+                      f"Frame {frame_number:04d} | "
+                      f"{frame_number / fps:.2f} s\n"
+                      f"Offset: {offset:+.2f} s"
+                  )
+
+                  if frame_number == extension_frame:
+                      title += "\nHIP EXTENSION REFERENCE"
+                      color = "green"
+                      weight = "bold"
+
+                      ax.add_patch(
+                          plt.Rectangle(
+                              (0, 0),
+                              frames[frame_number].shape[1] - 1,
+                              frames[frame_number].shape[0] - 1,
+                              fill=False,
+                              edgecolor="green",
+                              linewidth=5
+                          )
+                      )
+                  else:
+                      color = "black"
+                      weight = "normal"
+
+                  ax.set_title(
+                      title,
+                      color=color,
+                      fontweight=weight,
+                      fontsize=11
+                  )
+
+              fig.suptitle(
+                  f"Project 2 - {side.title()} Foot-Off "
+                  f"Candidate {event_number:02d}\n"
+                  "Identify the first frame where the "
+                  "trailing foot is completely airborne",
+                  fontsize=18,
+                  fontweight="bold"
+              )
+
+              plt.tight_layout(
+                  rect=[0, 0, 1, 0.93]
+              )
+
+              filename = (
+                  f"{side}_foot_off_event_"
+                  f"{event_number:02d}.png"
+              )
+
+              fig.savefig(
+                  image_folder / filename,
+                  dpi=150,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+              results.append({
+                  "side": side,
+                  "event_number": event_number,
+                  "hip_extension_frame": extension_frame,
+                  "hip_extension_time_seconds":
+                      extension_frame / fps,
+                  "hip_angle_deg": event["hip_angle_deg"],
+                  "review_start_frame": start,
+                  "review_end_frame": end,
+                  "last_ground_contact_frame": None,
+                  "first_airborne_frame": None,
+                  "foot_off_time_seconds": None,
+                  "verification_status": "pending_manual_review",
+                  "confidence": None,
+                  "notes": None
+              })
+
+          result_df = pd.DataFrame(results)
+
+          result_df.to_csv(
+              output / "foot_off_verification.csv",
+              index=False
+          )
+
+          result_df.to_excel(
+              output / "foot_off_verification.xlsx",
+              index=False
+          )
+
+          print("Video FPS:", fps)
+          print("Total video frames:", total_frames)
+          print("Total candidate events:", len(result_df))
+
+          print(
+              "Left candidates:",
+              (result_df["side"] == "left").sum()
+          )
+
+          print(
+              "Right candidates:",
+              (result_df["side"] == "right").sum()
+          )
+
+          print("Foot-off verification images generated")
+          print("Manual confirmation required")
+          PY
+
+      - name: Upload foot-off results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-foot-off-results
+          path: foot_off_results/
+          if-no-files-found: error
