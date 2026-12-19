@@ -1,0 +1,248 @@
+name: Detect Maximum Hip Extension Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  detect-hip-extension:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas scipy matplotlib openpyxl
+
+      - name: Retrieve filtered joint angles
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-filtered-joint-angles
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 50523354765
+          path: filtered_data
+
+      - name: Detect maximum hip extension
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          from scipy.signal import find_peaks
+
+          FS = 25
+          MIN_DISTANCE_SECONDS = 0.8
+          PROMINENCE_DEG = 15
+          EDGE_SECONDS = 0.4
+
+          output_dir = Path("results")
+          output_dir.mkdir(exist_ok=True)
+
+          df = None
+          columns = {}
+
+          for file in sorted(Path("filtered_data").rglob("*.csv")):
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+
+              selected = {}
+
+              for side in ["right", "left"]:
+                  matches = [
+                      c for c in candidate.columns
+                      if side in c and "hip" in c and "filtered" in c
+                  ]
+
+                  if len(matches) == 1:
+                      selected[side] = matches[0]
+
+              if len(selected) == 2 and {"frame", "time_seconds"}.issubset(candidate.columns):
+                  df = candidate
+                  columns = selected
+                  print("Input file:", file)
+                  break
+
+          if df is None:
+              raise RuntimeError(
+                  "Could not identify filtered hip angle columns. "
+                  "Check the filtered CSV column names."
+              )
+
+          df = df.sort_values("frame").reset_index(drop=True)
+
+          if len(df) != 484:
+              raise RuntimeError("Expected 484 frames")
+
+          if not np.all(np.diff(df["frame"]) == 1):
+              raise RuntimeError("Missing or duplicate frames")
+
+          time = df["time_seconds"].to_numpy(dtype=float)
+
+          if not np.allclose(np.diff(time), 1 / FS):
+              raise RuntimeError("Unexpected sampling interval")
+
+          events = []
+          colors = {"right": "red", "left": "blue"}
+
+          fig, axes = plt.subplots(
+              2, 1, figsize=(16, 9), sharex=True
+          )
+
+          for ax, side in zip(axes, ["right", "left"]):
+
+              hip = df[columns[side]].to_numpy(dtype=float)
+
+              if not np.all(np.isfinite(hip)):
+                  raise RuntimeError(f"Invalid {side} hip angles")
+
+              peaks, properties = find_peaks(
+                  -hip,
+                  distance=round(FS * MIN_DISTANCE_SECONDS),
+                  prominence=PROMINENCE_DEG
+              )
+
+              accepted = []
+
+              for i, peak in enumerate(peaks):
+
+                  if time[peak] - time[0] < EDGE_SECONDS:
+                      continue
+
+                  if time[-1] - time[peak] < EDGE_SECONDS:
+                      continue
+
+                  accepted.append(peak)
+
+                  events.append({
+                      "side": side,
+                      "event_number": len(accepted),
+                      "frame": int(df.iloc[peak]["frame"]),
+                      "time_seconds": float(time[peak]),
+                      "hip_angle_deg": float(hip[peak]),
+                      "prominence_deg": float(properties["prominences"][i]),
+                      "event_type": "maximum_hip_extension",
+                      "foot_off_status": "estimated_unverified"
+                  })
+
+              accepted = np.array(accepted, dtype=int)
+
+              if len(accepted) < 2:
+                  raise RuntimeError(
+                      f"Insufficient extension events for {side} hip"
+                  )
+
+              ax.plot(
+                  time, hip,
+                  color=colors[side],
+                  linewidth=1.8,
+                  label="Filtered hip angle"
+              )
+
+              ax.scatter(
+                  time[accepted],
+                  hip[accepted],
+                  color="green",
+                  s=45,
+                  zorder=5,
+                  label="Maximum hip extension"
+              )
+
+              for number, peak in enumerate(accepted, start=1):
+
+                  ax.axvline(
+                      time[peak],
+                      color="green",
+                      linestyle="--",
+                      alpha=0.35
+                  )
+
+                  ax.annotate(
+                      str(number),
+                      (time[peak], hip[peak]),
+                      xytext=(0, -14),
+                      textcoords="offset points",
+                      ha="center",
+                      fontsize=8
+                  )
+
+              ax.axhline(0, color="black", linewidth=0.7)
+              ax.set_title(f"{side.capitalize()} Hip")
+              ax.set_ylabel("Estimated hip angle (degrees)")
+              ax.grid(alpha=0.2)
+              ax.legend(loc="upper left")
+
+              print(f"{side.capitalize()} hip extension events: {len(accepted)}")
+
+          axes[-1].set_xlabel("Time (seconds)")
+
+          fig.suptitle(
+              "Project 2 - Maximum Hip Extension Detection",
+              fontsize=16
+          )
+
+          fig.tight_layout()
+
+          fig.savefig(
+              output_dir / "maximum_hip_extension_events.png",
+              dpi=300,
+              bbox_inches="tight"
+          )
+
+          plt.close(fig)
+
+          event_df = pd.DataFrame(events)
+
+          event_df = event_df.sort_values(
+              ["side", "time_seconds"]
+          ).reset_index(drop=True)
+
+          event_df["time_since_previous_event_seconds"] = (
+              event_df.groupby("side")["time_seconds"].diff()
+          )
+
+          event_df.to_csv(
+              output_dir / "maximum_hip_extension_events.csv",
+              index=False
+          )
+
+          event_df.to_excel(
+              output_dir / "maximum_hip_extension_events.xlsx",
+              index=False
+          )
+
+          parameters = pd.DataFrame([{
+              "sampling_frequency_hz": FS,
+              "minimum_event_distance_seconds": MIN_DISTANCE_SECONDS,
+              "minimum_prominence_deg": PROMINENCE_DEG,
+              "excluded_edge_seconds": EDGE_SECONDS,
+              "hip_angle_convention": "positive flexion, negative extension",
+              "event_definition": "local minimum of filtered hip angle",
+              "validation_status": "unverified"
+          }])
+
+          parameters.to_csv(
+              output_dir / "detection_parameters.csv",
+              index=False
+          )
+
+          print("\nMaximum hip extension detection complete")
+          print(event_df.to_string(index=False))
+          print("\nTotal events:", len(event_df))
+
+          PY
+
+      - name: Upload maximum hip extension results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-hip-extension-events
+          path: results/
+          if-no-files-found: error
