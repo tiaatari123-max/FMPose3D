@@ -1,0 +1,214 @@
+name: Calculate Signed Joint Angles Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  calculate-signed-angles:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas openpyxl matplotlib
+
+      - name: Retrieve Project 2 coordinates
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-coordinates
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47393602757
+          path: coordinates
+
+      - name: Calculate signed hip and knee angles
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          FPS = 25
+          EXPECTED_FRAMES = 484
+
+          df = None
+
+          for file in Path("coordinates").rglob("*.csv"):
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+
+              required = {"frame", "joint_index", "x", "y", "z"}
+
+              if required.issubset(candidate.columns):
+                  df = candidate
+                  break
+
+          if df is None:
+              raise RuntimeError("Coordinate CSV not found")
+
+          def unit(v):
+              norm = np.linalg.norm(v)
+              if not np.isfinite(norm) or norm < 1e-8:
+                  raise ValueError("Invalid anatomical vector")
+              return v / norm
+
+          def angle(a, b):
+              cosine = np.dot(unit(a), unit(b))
+              return np.degrees(
+                  np.arccos(np.clip(cosine, -1, 1))
+              )
+
+          def signed_hip_angle(thigh, up, forward):
+              anterior = np.dot(thigh, forward)
+              inferior = np.dot(thigh, -up)
+
+              if np.hypot(anterior, inferior) < 1e-8:
+                  raise ValueError("Invalid sagittal projection")
+
+              return np.degrees(
+                  np.arctan2(anterior, inferior)
+              )
+
+          results = []
+
+          for frame, group in df.groupby("frame", sort=True):
+
+              if len(group) != 17:
+                  raise RuntimeError(f"Invalid frame {frame}")
+
+              if set(group["joint_index"]) != set(range(17)):
+                  raise RuntimeError(f"Missing joints in frame {frame}")
+
+              p = group.sort_values("joint_index")[
+                  ["x", "y", "z"]
+              ].to_numpy(dtype=float)
+
+              if not np.isfinite(p).all():
+                  raise RuntimeError(f"Invalid coordinates in frame {frame}")
+
+              # Superior axis: pelvis to thorax
+              up = unit(p[8] - p[0])
+
+              # Anatomical right axis
+              right = p[1] - p[4]
+
+              # Make right axis perpendicular to trunk
+              right = unit(right - np.dot(right, up) * up)
+
+              # Anterior axis, assuming right-handed coordinates
+              forward = unit(np.cross(up, right))
+
+              # Hip-to-knee vectors
+              right_thigh = p[2] - p[1]
+              left_thigh = p[5] - p[4]
+
+              # Signed trunk-relative sagittal hip angles
+              right_hip = signed_hip_angle(
+                  right_thigh, up, forward
+              )
+
+              left_hip = signed_hip_angle(
+                  left_thigh, up, forward
+              )
+
+              # Three-dimensional knee flexion estimates
+              right_knee = 180 - angle(
+                  p[1] - p[2],
+                  p[3] - p[2]
+              )
+
+              left_knee = 180 - angle(
+                  p[4] - p[5],
+                  p[6] - p[5]
+              )
+
+              results.append({
+                  "frame": int(frame),
+                  "time_seconds": (frame - df["frame"].min()) / FPS,
+                  "right_hip_deg": right_hip,
+                  "left_hip_deg": left_hip,
+                  "right_knee_deg": right_knee,
+                  "left_knee_deg": left_knee
+              })
+
+          output = pd.DataFrame(results)
+
+          if len(output) != EXPECTED_FRAMES:
+              raise RuntimeError("Expected 484 frames")
+
+          if not np.all(np.diff(output["frame"]) == 1):
+              raise RuntimeError("Missing or nonconsecutive frames")
+
+          if not np.isfinite(output.to_numpy()).all():
+              raise RuntimeError("Nonfinite output values")
+
+          Path("results").mkdir(exist_ok=True)
+
+          output.to_csv(
+              "results/signed_joint_angles_project_2.csv",
+              index=False
+          )
+
+          output.to_excel(
+              "results/signed_joint_angles_project_2.xlsx",
+              index=False
+          )
+
+          for joint in ["hip", "knee"]:
+
+              plt.figure(figsize=(16, 5))
+
+              plt.plot(
+                  output["time_seconds"],
+                  output[f"right_{joint}_deg"],
+                  color="red",
+                  label="Right"
+              )
+
+              plt.plot(
+                  output["time_seconds"],
+                  output[f"left_{joint}_deg"],
+                  color="blue",
+                  label="Left"
+              )
+
+              plt.axhline(0, color="black", linewidth=0.8)
+
+              plt.xlabel("Time (seconds)")
+              plt.ylabel("Estimated joint angle (degrees)")
+              plt.title(f"Project 2 - Raw {joint.capitalize()} Angles")
+              plt.legend()
+              plt.grid(alpha=0.25)
+              plt.tight_layout()
+
+              plt.savefig(
+                  f"results/raw_{joint}_angles.png",
+                  dpi=300
+              )
+
+              plt.close()
+
+          print("Total frames:", len(output))
+          print("Sampling frequency:", FPS)
+          print("Joint angles per frame: 4")
+          print(output.describe().to_string())
+          print("Signed joint angle calculation complete")
+
+          PY
+
+      - name: Upload signed joint angle results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-signed-joint-angles
+          path: results/
+          if-no-files-found: error
