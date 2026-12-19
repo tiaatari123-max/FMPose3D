@@ -1,0 +1,270 @@
+name: Filter Joint Angles Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  filter-angles:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install numpy pandas scipy matplotlib openpyxl
+
+      - name: Retrieve signed joint angles
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-signed-joint-angles
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 50516998658
+          path: signed_angles
+
+      - name: Filter hip and knee angles
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          from scipy.signal import butter, sosfiltfilt
+
+          FS = 25.0
+          CUTOFF = 6.0
+          ORDER = 4
+
+          df = None
+          columns = {}
+
+          for file in Path("signed_angles").rglob("*.csv"):
+              candidate = pd.read_csv(file)
+              candidate.columns = candidate.columns.str.strip().str.lower()
+
+              if not {"frame", "time_seconds"}.issubset(candidate.columns):
+                  continue
+
+              matches = {}
+
+              for side in ["right", "left"]:
+                  for joint in ["hip", "knee"]:
+                      key = f"{side}_{joint}"
+                      options = [
+                          c for c in candidate.columns
+                          if side in c and joint in c
+                          and "deg" in c
+                          and "filtered" not in c
+                          and "velocity" not in c
+                      ]
+
+                      if len(options) == 1:
+                          matches[key] = options[0]
+
+              if len(matches) == 4:
+                  df = candidate
+                  columns = matches
+                  print("Selected file:", file)
+                  break
+
+          if df is None:
+              raise RuntimeError(
+                  "Could not uniquely identify four joint angle columns"
+              )
+
+          df = df.sort_values("frame").reset_index(drop=True)
+
+          if len(df) != 484:
+              raise RuntimeError("Expected 484 frames")
+
+          if not np.all(np.diff(df["frame"]) == 1):
+              raise RuntimeError("Missing or duplicate frames")
+
+          if not np.allclose(
+              np.diff(df["time_seconds"]), 1 / FS
+          ):
+              raise RuntimeError("Unexpected sampling interval")
+
+          sos = butter(
+              ORDER,
+              CUTOFF,
+              btype="lowpass",
+              fs=FS,
+              output="sos"
+          )
+
+          output = df[["frame", "time_seconds"]].copy()
+
+          for key, column in columns.items():
+              raw = df[column].to_numpy(dtype=float)
+
+              if not np.isfinite(raw).all():
+                  raise RuntimeError(
+                      f"Invalid angle values in {column}"
+                  )
+
+              filtered = sosfiltfilt(sos, raw)
+
+              output[f"{key}_raw_deg"] = raw
+              output[f"{key}_filtered_deg"] = filtered
+
+              print(key, "source column:", column)
+              print("Raw range:", raw.min(), raw.max())
+              print(
+                  "Filtered range:",
+                  filtered.min(),
+                  filtered.max()
+              )
+
+          results = Path("filtered_results")
+          results.mkdir(exist_ok=True)
+
+          output.to_csv(
+              results / "filtered_joint_angles_project_2.csv",
+              index=False
+          )
+
+          output.to_excel(
+              results / "filtered_joint_angles_project_2.xlsx",
+              index=False
+          )
+
+          time = output["time_seconds"]
+
+          for joint in ["hip", "knee"]:
+
+              fig, axes = plt.subplots(
+                  2, 1,
+                  figsize=(16, 9),
+                  sharex=True
+              )
+
+              for ax, side, color in zip(
+                  axes,
+                  ["right", "left"],
+                  ["red", "blue"]
+              ):
+
+                  ax.plot(
+                      time,
+                      output[f"{side}_{joint}_raw_deg"],
+                      color=color,
+                      alpha=0.25,
+                      linewidth=1,
+                      label="Raw angle"
+                  )
+
+                  ax.plot(
+                      time,
+                      output[f"{side}_{joint}_filtered_deg"],
+                      color=color,
+                      linewidth=2,
+                      label="Filtered angle"
+                  )
+
+                  ax.set_title(
+                      f"{side.capitalize()} {joint.capitalize()}"
+                  )
+
+                  ax.set_ylabel("Estimated angle (degrees)")
+                  ax.axhline(0, color="black", linewidth=0.7)
+                  ax.grid(alpha=0.2)
+                  ax.legend()
+
+              axes[-1].set_xlabel("Time (seconds)")
+
+              fig.suptitle(
+                  f"Project 2 - Raw vs Filtered {joint.capitalize()} Angles"
+              )
+
+              fig.tight_layout()
+
+              fig.savefig(
+                  results / f"raw_vs_filtered_{joint}_angles.png",
+                  dpi=300,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+              fig, ax = plt.subplots(figsize=(16, 5))
+
+              for side, color in [
+                  ("right", "red"),
+                  ("left", "blue")
+              ]:
+
+                  ax.plot(
+                      time,
+                      output[f"{side}_{joint}_filtered_deg"],
+                      color=color,
+                      linewidth=1.8,
+                      label=side.capitalize()
+                  )
+
+              ax.set_title(
+                  f"Project 2 - Filtered {joint.capitalize()} Angles"
+              )
+
+              ax.set_xlabel("Time (seconds)")
+              ax.set_ylabel("Estimated angle (degrees)")
+              ax.axhline(0, color="black", linewidth=0.7)
+              ax.grid(alpha=0.2)
+              ax.legend()
+
+              fig.tight_layout()
+
+              fig.savefig(
+                  results / f"filtered_{joint}_angles.png",
+                  dpi=300,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+          metadata = pd.DataFrame({
+              "parameter": [
+                  "Sampling frequency (Hz)",
+                  "Cutoff frequency (Hz)",
+                  "Butterworth design order",
+                  "Filtering method",
+                  "Total frames",
+                  "Source workflow run",
+                  "Cutoff status"
+              ],
+              "value": [
+                  FS,
+                  CUTOFF,
+                  ORDER,
+                  "Forward-backward zero-phase SOS",
+                  len(output),
+                  "50516998658",
+                  "Preliminary - requires sensitivity analysis"
+              ]
+          })
+
+          metadata.to_csv(
+              results / "filter_parameters.csv",
+              index=False
+          )
+
+          print("Filtering completed successfully")
+          print("Total frames:", len(output))
+          print("Sampling frequency:", FS)
+          print("Cutoff frequency:", CUTOFF)
+          PY
+
+      - name: Upload filtered results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-filtered-joint-angles
+          path: filtered_results/
+          if-no-files-found: error
