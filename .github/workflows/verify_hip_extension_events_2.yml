@@ -1,0 +1,246 @@
+
+name: Verify Hip Extension Events Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-hip-extension:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas matplotlib opencv-python-headless openpyxl
+
+      - name: Retrieve hip extension events
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-hip-extension-events
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: events
+          run-id: 50525588687
+
+      - name: Generate visual verification images
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import cv2
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+
+          VIDEO = "research/running_kinematics_2/running_2_github.mp4"
+
+          WINDOW = 5
+
+          output = Path("verification_results")
+          output.mkdir(exist_ok=True)
+
+          required = {
+              "side",
+              "event_number",
+              "frame",
+              "time_seconds",
+              "hip_angle_deg"
+          }
+
+          events = None
+
+          for file in Path("events").rglob("*.csv"):
+              candidate = pd.read_csv(file)
+
+              candidate.columns = (
+                  candidate.columns.str.strip().str.lower()
+              )
+
+              if required.issubset(candidate.columns):
+                  events = candidate
+                  break
+
+          if events is None:
+              raise RuntimeError("Hip extension event CSV not found")
+
+          cap = cv2.VideoCapture(VIDEO)
+
+          if not cap.isOpened():
+              raise RuntimeError("Project 2 video could not be opened")
+
+          fps = cap.get(cv2.CAP_PROP_FPS)
+
+          frames = []
+
+          while True:
+              success, image = cap.read()
+
+              if not success:
+                  break
+
+              frames.append(
+                  cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+              )
+
+          cap.release()
+
+          if len(frames) != 484:
+              raise RuntimeError(
+                  f"Expected 484 frames, found {len(frames)}"
+              )
+
+          if not np.isclose(fps, 25, atol=0.1):
+              raise RuntimeError(f"Unexpected frame rate: {fps}")
+
+          print("Video frames:", len(frames))
+          print("Frame rate:", fps)
+          print("Detected events:", len(events))
+
+          verification = []
+
+          for _, event in events.iterrows():
+
+              side = str(event["side"]).lower()
+              number = int(event["event_number"])
+              center = int(event["frame"])
+              angle = float(event["hip_angle_deg"])
+
+              if not 0 <= center < len(frames):
+                  raise RuntimeError(f"Invalid event frame: {center}")
+
+              indices = range(
+                  center - WINDOW,
+                  center + WINDOW + 1
+              )
+
+              fig, axes = plt.subplots(
+                  3, 4,
+                  figsize=(20, 12)
+              )
+
+              axes = axes.flatten()
+
+              for ax in axes:
+                  ax.axis("off")
+
+              for ax, frame in zip(axes, indices):
+
+                  if frame < 0 or frame >= len(frames):
+                      ax.set_title("Outside recording")
+                      continue
+
+                  ax.imshow(frames[frame])
+
+                  offset = frame - center
+
+                  title = (
+                      f"Frame {frame:04d} | "
+                      f"{frame / fps:.2f} s\n"
+                      f"Offset: {offset / fps:+.2f} s"
+                  )
+
+                  if frame == center:
+
+                      title += "\nMAXIMUM HIP EXTENSION"
+
+                      ax.set_title(
+                          title,
+                          color="green",
+                          fontweight="bold",
+                          fontsize=11
+                      )
+
+                      height, width = frames[frame].shape[:2]
+
+                      border = plt.Rectangle(
+                          (2, 2),
+                          width - 5,
+                          height - 5,
+                          fill=False,
+                          edgecolor="green",
+                          linewidth=5
+                      )
+
+                      ax.add_patch(border)
+
+                  else:
+                      ax.set_title(title, fontsize=11)
+
+              fig.suptitle(
+                  f"Project 2 - {side.capitalize()} Hip "
+                  f"Extension Event {number:02d}\n"
+                  f"Estimated hip angle: {angle:.2f} degrees",
+                  fontsize=18,
+                  fontweight="bold"
+              )
+
+              fig.tight_layout(
+                  rect=[0, 0, 1, 0.93]
+              )
+
+              side_folder = output / side
+              side_folder.mkdir(exist_ok=True)
+
+              filename = (
+                  f"{side}_event_{number:02d}"
+                  f"_frame_{center:04d}.png"
+              )
+
+              fig.savefig(
+                  side_folder / filename,
+                  dpi=150,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+              verification.append({
+                  "side": side,
+                  "event_number": number,
+                  "max_hip_extension_frame": center,
+                  "max_hip_extension_time_seconds": center / fps,
+                  "hip_angle_deg": angle,
+                  "visual_foot_off_frame": "",
+                  "visual_foot_off_time_seconds": "",
+                  "timing_difference_seconds": "",
+                  "verification_status": "pending",
+                  "notes": ""
+              })
+
+          review = pd.DataFrame(verification)
+
+          review.to_csv(
+              output / "hip_extension_verification.csv",
+              index=False
+          )
+
+          review.to_excel(
+              output / "hip_extension_verification.xlsx",
+              index=False
+          )
+
+          print("Verification images generated:", len(review))
+          print("Visual verification pending")
+
+          PY
+
+      - name: Upload verification results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-hip-extension-verification
+          path: verification_results/
+          if-no-files-found: error
