@@ -1,3 +1,4 @@
+
 name: Combine Gait Events Project 2
 
 on:
@@ -91,22 +92,21 @@ jobs:
                   if old in df.columns and new not in df.columns
               })
 
-                    def read_events(path, event_type, status):
+          def read_events(path, event_type, status):
               df = normalize_columns(pd.read_csv(path))
 
               if event_type == "foot_off":
-                  df = df.rename(columns={
-                      "foot_off_frame": "frame",
-                      "foot_off_time_seconds": "time_seconds"
-                  })
+                  if "foot_off_frame" in df.columns:
+                      df["frame"] = df["foot_off_frame"]
 
               if event_type == "maximum_hip_extension":
-                  df = df.rename(columns={
-                      "hip_extension_frame": "frame",
-                      "hip_extension_time_seconds": "time_seconds"
-                  })
+                  if "hip_extension_frame" in df.columns:
+                      df["frame"] = df["hip_extension_frame"]
+                  elif "max_hip_extension_frame" in df.columns:
+                      df["frame"] = df["max_hip_extension_frame"]
 
               required = {"frame", "side"}
+
               if not required.issubset(df.columns):
                   raise ValueError(
                       f"Unexpected columns in {path}: "
@@ -127,8 +127,10 @@ jobs:
 
               df["frame"] = df["frame"].astype(int)
               df["side"] = df["side"].astype(str).str.strip().str.lower()
+
               df["side"] = df["side"].replace({
-                  "r": "right", "l": "left"
+                  "r": "right",
+                  "l": "left"
               })
 
               if not df["side"].isin(["left", "right"]).all():
