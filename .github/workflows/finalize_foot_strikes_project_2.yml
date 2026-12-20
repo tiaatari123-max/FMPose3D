@@ -1,0 +1,459 @@
+
+name: Finalize Foot Strikes Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  finalize-foot-strikes:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install pandas numpy openpyxl matplotlib opencv-python-headless
+
+      - name: Retrieve foot strike V2 results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inputs/foot_strikes
+
+          gh run download 50673075625 \
+            --name running-project-2-foot-strikes-v2 \
+            --dir inputs/foot_strikes
+
+          find inputs -type f
+
+      - name: Prepare foot strike review package
+        run: |
+          python <<'PY'
+          import pandas as pd
+          import numpy as np
+          import cv2
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+          from pathlib import Path
+          from openpyxl.styles import Font, PatternFill
+          from openpyxl.worksheet.datavalidation import DataValidation
+
+          FPS = 25
+          TOTAL_FRAMES = 484
+
+          video_path = Path(
+              "research/running_kinematics_2/"
+              "running_2_github.mp4"
+          )
+
+          output = Path("project_2_foot_strike_review")
+          output.mkdir(exist_ok=True)
+
+          image_dir = output / "review_images"
+          image_dir.mkdir(exist_ok=True)
+
+          files = list(
+              Path("inputs/foot_strikes").rglob("*.xlsx")
+          )
+
+          matches = []
+
+          for file in files:
+              workbook = pd.ExcelFile(file)
+
+              if "Polarity Positive" in workbook.sheet_names:
+                  matches.append(file)
+
+          if len(matches) != 1:
+              raise ValueError(
+                  f"Cannot uniquely identify V2 workbook: {matches}"
+              )
+
+          source = matches[0]
+
+          candidates = pd.read_excel(
+              source,
+              sheet_name="Polarity Positive"
+          )
+
+          candidates.columns = [
+              str(c).strip().lower().replace(" ", "_")
+              for c in candidates.columns
+          ]
+
+          required = {
+              "frame",
+              "side",
+              "axis_polarity"
+          }
+
+          if not required.issubset(candidates.columns):
+              raise ValueError(
+                  f"Unexpected columns: {list(candidates.columns)}"
+              )
+
+          candidates["axis_polarity"] = pd.to_numeric(
+              candidates["axis_polarity"],
+              errors="raise"
+          )
+
+          candidates = candidates[
+              candidates["axis_polarity"] == 1
+          ].copy()
+
+          candidates["frame"] = pd.to_numeric(
+              candidates["frame"],
+              errors="raise"
+          )
+
+          if (
+              (candidates["frame"] % 1 != 0).any()
+              or not candidates["frame"].between(
+                  0, TOTAL_FRAMES - 1
+              ).all()
+          ):
+              raise ValueError("Invalid candidate frames")
+
+          candidates["frame"] = candidates["frame"].astype(int)
+
+          candidates["side"] = (
+              candidates["side"]
+              .astype(str)
+              .str.strip()
+              .str.lower()
+          )
+
+          if not candidates["side"].isin(
+              ["left", "right"]
+          ).all():
+              raise ValueError("Invalid side labels")
+
+          candidates = candidates.sort_values(
+              "frame"
+          ).reset_index(drop=True)
+
+          if len(candidates) != 25:
+              raise ValueError(
+                  f"Expected 25 candidates, found {len(candidates)}"
+              )
+
+          if candidates.duplicated(
+              ["frame", "side"]
+          ).any():
+              raise ValueError("Duplicate candidate events")
+
+          cap = cv2.VideoCapture(str(video_path))
+
+          if not cap.isOpened():
+              raise ValueError("Cannot open Project 2 video")
+
+          actual_fps = cap.get(cv2.CAP_PROP_FPS)
+
+          if not np.isclose(actual_fps, FPS, atol=0.1):
+              raise ValueError(
+                  f"Unexpected video FPS: {actual_fps}"
+              )
+
+          frames = []
+
+          while True:
+              success, frame = cap.read()
+
+              if not success:
+                  break
+
+              frames.append(
+                  cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+              )
+
+          cap.release()
+
+          if len(frames) != TOTAL_FRAMES:
+              raise ValueError(
+                  f"Expected 484 frames, decoded {len(frames)}"
+              )
+
+          review_rows = []
+
+          for index, row in candidates.iterrows():
+
+              event_number = index + 1
+              frame_number = int(row["frame"])
+              side = row["side"]
+
+              start = max(0, frame_number - 4)
+
+              end = min(
+                  TOTAL_FRAMES - 1,
+                  frame_number + 4
+              )
+
+              selected_frames = list(
+                  range(start, end + 1)
+              )
+
+              fig, axes = plt.subplots(
+                  3,
+                  3,
+                  figsize=(18, 12)
+              )
+
+              axes = axes.flatten()
+
+              for ax in axes:
+                  ax.axis("off")
+
+              for ax, current in zip(
+                  axes,
+                  selected_frames
+              ):
+
+                  image = frames[current]
+
+                  ax.imshow(image)
+
+                  detected = current == frame_number
+
+                  title = (
+                      f"Frame {current:04d} | "
+                      f"{current / FPS:.2f} s"
+                  )
+
+                  if detected:
+                      title += "\nDETECTED CANDIDATE"
+
+                  ax.set_title(
+                      title,
+                      fontsize=13,
+                      fontweight="bold",
+                      color="red" if detected else "black"
+                  )
+
+                  if detected:
+                      height, width = image.shape[:2]
+
+                      rectangle = plt.Rectangle(
+                          (2, 2),
+                          width - 4,
+                          height - 4,
+                          fill=False,
+                          edgecolor="red",
+                          linewidth=4
+                      )
+
+                      ax.add_patch(rectangle)
+
+              fig.suptitle(
+                  f"Project 2 - Foot Strike Review "
+                  f"{event_number:02d}\n"
+                  f"Predicted side: {side.upper()} | "
+                  f"Candidate frame: {frame_number}",
+                  fontsize=20,
+                  fontweight="bold"
+              )
+
+              fig.tight_layout(
+                  rect=[0, 0, 1, 0.93]
+              )
+
+              filename = (
+                  f"foot_strike_{event_number:02d}_"
+                  f"{side}_frame_{frame_number:04d}.png"
+              )
+
+              fig.savefig(
+                  image_dir / filename,
+                  dpi=150,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+              review_rows.append({
+                  "event_number": event_number,
+                  "predicted_side": side,
+                  "detected_frame": frame_number,
+                  "detected_time_seconds": frame_number / FPS,
+                  "axis_polarity": 1,
+                  "verified_frame": "",
+                  "verified_side": "",
+                  "verified_time_seconds": "",
+                  "review_status": "pending_review",
+                  "confidence": "",
+                  "review_notes": "",
+                  "review_image": filename
+              })
+
+              print(
+                  f"Created review image {event_number}/25"
+              )
+
+          review = pd.DataFrame(review_rows)
+
+          summary = review.groupby(
+              ["predicted_side", "review_status"]
+          ).size().reset_index(name="event_count")
+
+          review.to_csv(
+              output / "foot_strike_review_project_2.csv",
+              index=False
+          )
+
+          candidates.to_csv(
+              output / "positive_polarity_candidates.csv",
+              index=False
+          )
+
+          summary.to_csv(
+              output / "foot_strike_review_summary.csv",
+              index=False
+          )
+
+          excel_path = (
+              output / "foot_strike_review_project_2.xlsx"
+          )
+
+          with pd.ExcelWriter(
+              excel_path,
+              engine="openpyxl"
+          ) as writer:
+
+              review.to_excel(
+                  writer,
+                  sheet_name="Manual Review",
+                  index=False
+              )
+
+              candidates.to_excel(
+                  writer,
+                  sheet_name="Original Candidates",
+                  index=False
+              )
+
+              summary.to_excel(
+                  writer,
+                  sheet_name="Summary",
+                  index=False
+              )
+
+              for ws in writer.book.worksheets:
+
+                  ws.freeze_panes = "A2"
+                  ws.auto_filter.ref = ws.dimensions
+
+                  for cell in ws[1]:
+                      cell.font = Font(
+                          bold=True,
+                          color="FFFFFF"
+                      )
+
+                      cell.fill = PatternFill(
+                          "solid",
+                          fgColor="244062"
+                      )
+
+                  for column in ws.columns:
+
+                      length = max(
+                          len(str(cell.value or ""))
+                          for cell in column
+                      )
+
+                      ws.column_dimensions[
+                          column[0].column_letter
+                      ].width = min(
+                          max(length + 3, 15),
+                          60
+                      )
+
+              ws = writer.book["Manual Review"]
+
+              side_validation = DataValidation(
+                  type="list",
+                  formula1='"left,right,uncertain"',
+                  allow_blank=True
+              )
+
+              status_validation = DataValidation(
+                  type="list",
+                  formula1=(
+                      '"pending_review,confirmed,'
+                      'corrected,rejected,uncertain"'
+                  )
+              )
+
+              confidence_validation = DataValidation(
+                  type="list",
+                  formula1='"high,moderate,low"',
+                  allow_blank=True
+              )
+
+              frame_validation = DataValidation(
+                  type="whole",
+                  operator="between",
+                  formula1=0,
+                  formula2=TOTAL_FRAMES - 1,
+                  allow_blank=True
+              )
+
+              for validation, cells in [
+                  (side_validation, "G2:G26"),
+                  (status_validation, "I2:I26"),
+                  (confidence_validation, "J2:J26"),
+                  (frame_validation, "F2:F26")
+              ]:
+
+                  validation.showErrorMessage = True
+                  validation.errorTitle = "Invalid entry"
+                  validation.error = "Check the entered value."
+
+                  ws.add_data_validation(validation)
+                  validation.add(cells)
+
+              for row_number in range(2, 27):
+
+                  ws[f"H{row_number}"] = (
+                      f'=IF(F{row_number}="","",'
+                      f'F{row_number}/{FPS})'
+                  )
+
+                  ws[f"H{row_number}"].number_format = "0.00"
+
+                  for column in ["F", "G", "I", "J", "K"]:
+
+                      ws[f"{column}{row_number}"].fill = (
+                          PatternFill(
+                              "solid",
+                              fgColor="FFF2CC"
+                          )
+                      )
+
+          print("\nPROJECT 2 FOOT STRIKE REVIEW")
+          print(summary.to_string(index=False))
+          print(f"Total candidates: {len(review)}")
+          print(f"Review images: {len(review_rows)}")
+          print("All candidates remain pending manual review.")
+          print("Original detections have been preserved.")
+
+          PY
+
+      - name: Upload foot strike review package
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-foot-strike-review
+          path: project_2_foot_strike_review/
+          if-no-files-found: error
