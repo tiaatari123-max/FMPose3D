@@ -91,8 +91,20 @@ jobs:
                   if old in df.columns and new not in df.columns
               })
 
-          def read_events(path, event_type, status):
+                    def read_events(path, event_type, status):
               df = normalize_columns(pd.read_csv(path))
+
+              if event_type == "foot_off":
+                  df = df.rename(columns={
+                      "foot_off_frame": "frame",
+                      "foot_off_time_seconds": "time_seconds"
+                  })
+
+              if event_type == "maximum_hip_extension":
+                  df = df.rename(columns={
+                      "hip_extension_frame": "frame",
+                      "hip_extension_time_seconds": "time_seconds"
+                  })
 
               required = {"frame", "side"}
               if not required.issubset(df.columns):
