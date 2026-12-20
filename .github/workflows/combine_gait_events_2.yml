@@ -1,0 +1,293 @@
+name: Combine Gait Events Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  combine-gait-events:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install pandas numpy openpyxl
+
+      - name: Retrieve Project 2 results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          download_results() {
+            workflow="$1"
+            destination="$2"
+
+            run_id=$(gh run list \
+              --workflow "$workflow" \
+              --branch main \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')
+
+            if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+              echo "No successful run found for $workflow"
+              exit 1
+            fi
+
+            echo "$workflow: $run_id"
+            mkdir -p "$destination"
+            gh run download "$run_id" --dir "$destination"
+          }
+
+          download_results detect_foot_strikes_2.yml inputs/strikes
+          download_results detect_max_hip_extension_2.yml inputs/extension
+          download_results filter_joint_angles_2.yml inputs/angles
+
+          find inputs -name "*.csv"
+
+      - name: Combine gait events
+        run: |
+          python <<'PY'
+          import pandas as pd
+          import numpy as np
+          from pathlib import Path
+
+          FPS = 25
+          TOTAL_FRAMES = 484
+
+          output = Path("project_2_combined_results")
+          output.mkdir(exist_ok=True)
+
+          def normalize_columns(df):
+              df.columns = [
+                  str(c).strip().lower().replace(" ", "_")
+                  for c in df.columns
+              ]
+
+              aliases = {
+                  "frame_number": "frame",
+                  "frame_index": "frame",
+                  "event_frame": "frame",
+                  "peak_frame": "frame",
+                  "leg": "side",
+                  "limb": "side",
+                  "time": "time_seconds"
+              }
+
+              return df.rename(columns={
+                  old: new for old, new in aliases.items()
+                  if old in df.columns and new not in df.columns
+              })
+
+          def read_events(path, event_type, status):
+              df = normalize_columns(pd.read_csv(path))
+
+              required = {"frame", "side"}
+              if not required.issubset(df.columns):
+                  raise ValueError(
+                      f"Unexpected columns in {path}: "
+                      f"{list(df.columns)}"
+                  )
+
+              df["frame"] = pd.to_numeric(
+                  df["frame"], errors="raise"
+              )
+
+              if (
+                  (df["frame"] % 1 != 0).any()
+                  or not df["frame"].between(
+                      0, TOTAL_FRAMES - 1
+                  ).all()
+              ):
+                  raise ValueError(f"Invalid frames in {path}")
+
+              df["frame"] = df["frame"].astype(int)
+              df["side"] = df["side"].astype(str).str.strip().str.lower()
+              df["side"] = df["side"].replace({
+                  "r": "right", "l": "left"
+              })
+
+              if not df["side"].isin(["left", "right"]).all():
+                  raise ValueError(f"Invalid side labels in {path}")
+
+              df["time_seconds"] = df["frame"] / FPS
+              df["event_type"] = event_type
+              df["source_file"] = str(path)
+
+              if "status" in df.columns:
+                  df["original_status"] = df["status"]
+
+              df["verification_status"] = status
+
+              return df
+
+          def find_csv(folder, preferred):
+              files = list(Path(folder).rglob("*.csv"))
+
+              for name in preferred:
+                  matches = [f for f in files if f.name == name]
+                  if len(matches) == 1:
+                      return matches[0]
+
+              if len(files) == 1:
+                  return files[0]
+
+              raise ValueError(
+                  f"Cannot uniquely identify CSV in {folder}: "
+                  f"{[str(f) for f in files]}"
+              )
+
+          strikes_path = find_csv(
+              "inputs/strikes",
+              ["candidate_foot_strikes.csv"]
+          )
+
+          extension_path = find_csv(
+              "inputs/extension",
+              [
+                  "maximum_hip_extension_events.csv",
+                  "max_hip_extension_events.csv",
+                  "hip_extension_events.csv"
+              ]
+          )
+
+          angles_path = find_csv(
+              "inputs/angles",
+              [
+                  "filtered_joint_angles.csv",
+                  "filtered_joint_angles_project_2.csv",
+                  "filtered_hip_knee_angles.csv"
+              ]
+          )
+
+          foot_off_path = Path(
+              "research/running_kinematics_2/"
+              "manual_foot_off_events.csv"
+          )
+
+          strikes = read_events(
+              strikes_path,
+              "foot_strike",
+              "unverified"
+          )
+
+          foot_off = read_events(
+              foot_off_path,
+              "foot_off",
+              "manually_reviewed"
+          )
+
+          extension = read_events(
+              extension_path,
+              "maximum_hip_extension",
+              "automated_review_required"
+          )
+
+          events = pd.concat(
+              [strikes, foot_off, extension],
+              ignore_index=True
+          )
+
+          events = events.sort_values(
+              ["frame", "side", "event_type"]
+          ).reset_index(drop=True)
+
+          angles = normalize_columns(
+              pd.read_csv(angles_path)
+          )
+
+          if "frame" not in angles.columns:
+              raise ValueError("Angle data has no frame column")
+
+          angles["frame"] = pd.to_numeric(
+              angles["frame"], errors="raise"
+          )
+
+          if angles["frame"].duplicated().any():
+              raise ValueError("Duplicate frames in angle data")
+
+          if set(angles["frame"]) != set(range(TOTAL_FRAMES)):
+              raise ValueError("Angle frame coverage is incomplete")
+
+          angle_columns = [
+              c for c in angles.columns
+              if ("hip" in c or "knee" in c)
+              and pd.api.types.is_numeric_dtype(angles[c])
+          ]
+
+          if not angle_columns:
+              raise ValueError("No numeric hip or knee angles found")
+
+          combined = events.merge(
+              angles[["frame"] + angle_columns],
+              on="frame",
+              how="left",
+              validate="many_to_one",
+              suffixes=("", "_filtered")
+          )
+
+          first_columns = [
+              "frame",
+              "time_seconds",
+              "side",
+              "event_type",
+              "verification_status"
+          ]
+
+          remaining = [
+              c for c in combined.columns
+              if c not in first_columns
+          ]
+
+          combined = combined[first_columns + remaining]
+
+          summary = combined.groupby(
+              ["event_type", "side", "verification_status"]
+          ).size().reset_index(name="event_count")
+
+          combined.to_csv(
+              output / "combined_gait_events_project_2.csv",
+              index=False
+          )
+
+          summary.to_csv(
+              output / "gait_event_summary_project_2.csv",
+              index=False
+          )
+
+          with pd.ExcelWriter(
+              output / "combined_gait_events_project_2.xlsx",
+              engine="openpyxl"
+          ) as writer:
+              combined.to_excel(
+                  writer, sheet_name="Gait Events", index=False
+              )
+              summary.to_excel(
+                  writer, sheet_name="Event Summary", index=False
+              )
+
+          print("PROJECT 2 GAIT EVENT SUMMARY")
+          print(summary.to_string(index=False))
+          print(f"Total event records: {len(combined)}")
+          print("Angle columns:", angle_columns)
+          print("Results are preliminary until verification.")
+
+          PY
+
+      - name: Upload combined results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-combined-gait-events
+          path: project_2_combined_results/
