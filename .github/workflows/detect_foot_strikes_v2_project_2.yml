@@ -1,0 +1,567 @@
+name: Detect Foot Strikes V2 Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  detect-foot-strikes-v2:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install pandas numpy scipy matplotlib openpyxl
+
+      - name: Retrieve Project 2 coordinates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inputs
+
+          gh run download 47393602757 \
+            --name running-project-2-coordinates \
+            --dir inputs
+
+          find inputs -type f
+
+      - name: Detect potential foot strikes
+        run: |
+          python <<'PY'
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+
+          from pathlib import Path
+          from scipy.signal import butter, sosfiltfilt, find_peaks
+
+          FPS = 25
+          TOTAL_FRAMES = 484
+          CUTOFF = 6
+
+          output = Path("project_2_foot_strikes_v2")
+          output.mkdir(exist_ok=True)
+
+          required = {
+              "frame", "joint_index", "x", "y", "z"
+          }
+
+          matches = []
+
+          for path in Path("inputs").rglob("*.csv"):
+              header = pd.read_csv(path, nrows=0)
+              header.columns = [
+                  str(c).strip().lower()
+                  for c in header.columns
+              ]
+
+              if required.issubset(header.columns):
+                  matches.append(path)
+
+          if len(matches) != 1:
+              raise ValueError(
+                  f"Cannot identify coordinate CSV: {matches}"
+              )
+
+          df = pd.read_csv(matches[0])
+
+          df.columns = [
+              str(c).strip().lower()
+              for c in df.columns
+          ]
+
+          for column in required:
+              df[column] = pd.to_numeric(
+                  df[column], errors="raise"
+              )
+
+          if df.duplicated(
+              ["frame", "joint_index"]
+          ).any():
+              raise ValueError("Duplicate coordinate records")
+
+          if set(df["frame"]) != set(range(TOTAL_FRAMES)):
+              raise ValueError("Unexpected frame coverage")
+
+          if set(df["joint_index"]) != set(range(17)):
+              raise ValueError("Unexpected joint indices")
+
+          df = df.sort_values(
+              ["frame", "joint_index"]
+          )
+
+          if len(df) != TOTAL_FRAMES * 17:
+              raise ValueError("Incomplete joint coordinates")
+
+          poses = df[
+              ["x", "y", "z"]
+          ].to_numpy().reshape(TOTAL_FRAMES, 17, 3)
+
+          if not np.isfinite(poses).all():
+              raise ValueError("Invalid coordinate values")
+
+          frames = np.arange(TOTAL_FRAMES)
+          time = frames / FPS
+
+          sos = butter(
+              4,
+              CUTOFF,
+              btype="lowpass",
+              fs=FPS,
+              output="sos"
+          )
+
+          poses = sosfiltfilt(
+              sos,
+              poses,
+              axis=0
+          )
+
+          pelvis = poses[:, 0]
+
+          right_hip = poses[:, 1]
+          left_hip = poses[:, 4]
+
+          thorax = poses[:, 8]
+
+          def normalize(v):
+              length = np.linalg.norm(
+                  v, axis=1, keepdims=True
+              )
+
+              if np.any(length < 1e-8):
+                  raise ValueError("Degenerate body axis")
+
+              return v / length
+
+          # Estimate body-relative anatomical axes.
+          lateral = normalize(left_hip - right_hip)
+
+          up = thorax - pelvis
+
+          up = up - np.sum(
+              up * lateral,
+              axis=1,
+              keepdims=True
+          ) * lateral
+
+          up = normalize(up)
+
+          forward = normalize(
+              np.cross(up, lateral)
+          )
+
+          # Forward direction is inferred from joint geometry.
+          # Its sign must be checked against the source video.
+
+          def knee_flexion(hip, knee, ankle):
+
+              a = hip - knee
+              b = ankle - knee
+
+              numerator = np.sum(a * b, axis=1)
+
+              denominator = (
+                  np.linalg.norm(a, axis=1)
+                  * np.linalg.norm(b, axis=1)
+              )
+
+              if np.any(denominator < 1e-8):
+                  raise ValueError("Degenerate knee vectors")
+
+              cosine = np.clip(
+                  numerator / denominator,
+                  -1,
+                  1
+              )
+
+              return 180 - np.degrees(
+                  np.arccos(cosine)
+              )
+
+          signals = pd.DataFrame({
+              "frame": frames,
+              "time_seconds": time
+          })
+
+          records = []
+
+          sides = {
+              "left": (4, 5, 6),
+              "right": (1, 2, 3)
+          }
+
+          for side, indices in sides.items():
+
+              hip_index, knee_index, ankle_index = indices
+
+              hip = poses[:, hip_index]
+              knee = poses[:, knee_index]
+              ankle = poses[:, ankle_index]
+
+              relative_ankle = ankle - pelvis
+
+              leg_length = np.median(
+                  np.linalg.norm(hip - knee, axis=1)
+                  + np.linalg.norm(knee - ankle, axis=1)
+              )
+
+              if leg_length < 1e-8:
+                  raise ValueError("Invalid leg length")
+
+              displacement = np.sum(
+                  relative_ankle * forward,
+                  axis=1
+              ) / leg_length
+
+              displacement = sosfiltfilt(
+                  sos,
+                  displacement
+              )
+
+              velocity = np.gradient(
+                  displacement,
+                  1 / FPS
+              )
+
+              flexion = knee_flexion(
+                  hip, knee, ankle
+              )
+
+              flexion = sosfiltfilt(
+                  sos,
+                  flexion
+              )
+
+              signals[
+                  f"{side}_ankle_forward"
+              ] = displacement
+
+              signals[
+                  f"{side}_ankle_velocity"
+              ] = velocity
+
+              signals[
+                  f"{side}_knee_flexion_deg"
+              ] = flexion
+
+              # Examine both signal polarities because
+              # the forward-axis sign is not yet verified.
+
+              for polarity in [1, -1]:
+
+                  signal = polarity * displacement
+
+                  signal_range = (
+                      np.percentile(signal, 95)
+                      - np.percentile(signal, 5)
+                  )
+
+                  if signal_range < 1e-8:
+                      raise ValueError("Insufficient ankle motion")
+
+                  prominence = 0.15 * signal_range
+
+                  peaks, properties = find_peaks(
+                      signal,
+                      distance=int(0.55 * FPS),
+                      prominence=prominence
+                  )
+
+                  for i, frame in enumerate(peaks):
+
+                      before = max(0, frame - 2)
+                      after = min(
+                          TOTAL_FRAMES - 1,
+                          frame + 2
+                      )
+
+                      velocity_before = (
+                          polarity * velocity[before]
+                      )
+
+                      velocity_after = (
+                          polarity * velocity[after]
+                      )
+
+                      reversal = bool(
+                          velocity_before > 0
+                          and velocity_after < 0
+                      )
+
+                      records.append({
+                          "frame": int(frame),
+                          "time_seconds": frame / FPS,
+                          "side": side,
+                          "axis_polarity": polarity,
+                          "ankle_displacement": signal[frame],
+                          "peak_prominence":
+                              properties["prominences"][i],
+                          "velocity_before": velocity_before,
+                          "velocity_after": velocity_after,
+                          "velocity_reversal": reversal,
+                          "knee_flexion_deg": flexion[frame],
+                          "verification_status":
+                              "unverified"
+                      })
+
+          events = pd.DataFrame(records)
+
+          if events.empty:
+              raise ValueError("No potential events detected")
+
+          events = events.sort_values(
+              ["axis_polarity", "frame", "side"]
+          ).reset_index(drop=True)
+
+          events["timing_flags"] = ""
+          events["same_side_interval_s"] = np.nan
+          events["previous_event_interval_s"] = np.nan
+
+          for polarity in [1, -1]:
+
+              group = events[
+                  events["axis_polarity"] == polarity
+              ]
+
+              previous = None
+              previous_side = {}
+
+              for index, row in group.iterrows():
+
+                  flags = []
+                  side = row["side"]
+                  frame = row["frame"]
+
+                  if not row["velocity_reversal"]:
+                      flags.append(
+                          "review_velocity_reversal"
+                      )
+
+                  if previous is not None:
+
+                      interval = (
+                          frame - previous["frame"]
+                      ) / FPS
+
+                      events.at[
+                          index,
+                          "previous_event_interval_s"
+                      ] = interval
+
+                      if previous["side"] == side:
+                          flags.append(
+                              "non_alternating_side"
+                          )
+
+                      if interval < 0.20:
+                          flags.append(
+                              "short_event_interval"
+                          )
+
+                      if interval > 1.00:
+                          flags.append(
+                              "long_event_interval"
+                          )
+
+                  if side in previous_side:
+
+                      stride = (
+                          frame - previous_side[side]
+                      ) / FPS
+
+                      events.at[
+                          index,
+                          "same_side_interval_s"
+                      ] = stride
+
+                      if stride < 0.60 or stride > 2.00:
+                          flags.append(
+                              "review_stride_interval"
+                          )
+
+                  events.at[
+                      index, "timing_flags"
+                  ] = "; ".join(flags)
+
+                  previous = row
+                  previous_side[side] = frame
+
+          events["screening_status"] = np.where(
+              events["timing_flags"] == "",
+              "provisionally_plausible",
+              "review_required"
+          )
+
+          summary = events.groupby(
+              [
+                  "axis_polarity",
+                  "side",
+                  "screening_status"
+              ]
+          ).size().reset_index(name="event_count")
+
+          events.to_csv(
+              output / "foot_strike_candidates_v2.csv",
+              index=False
+          )
+
+          signals.to_csv(
+              output / "ankle_movement_signals.csv",
+              index=False
+          )
+
+          summary.to_csv(
+              output / "foot_strike_v2_summary.csv",
+              index=False
+          )
+
+          with pd.ExcelWriter(
+              output / "foot_strike_detection_v2.xlsx",
+              engine="openpyxl"
+          ) as writer:
+
+              summary.to_excel(
+                  writer,
+                  sheet_name="Summary",
+                  index=False
+              )
+
+              events[
+                  events["axis_polarity"] == 1
+              ].to_excel(
+                  writer,
+                  sheet_name="Polarity Positive",
+                  index=False
+              )
+
+              events[
+                  events["axis_polarity"] == -1
+              ].to_excel(
+                  writer,
+                  sheet_name="Polarity Negative",
+                  index=False
+              )
+
+              signals.to_excel(
+                  writer,
+                  sheet_name="Movement Signals",
+                  index=False
+              )
+
+          colors = {
+              "left": "blue",
+              "right": "red"
+          }
+
+          for polarity in [1, -1]:
+
+              fig, ax = plt.subplots(figsize=(16, 6))
+
+              for side in sides:
+
+                  signal = (
+                      polarity
+                      * signals[f"{side}_ankle_forward"]
+                  )
+
+                  ax.plot(
+                      time,
+                      signal,
+                      color=colors[side],
+                      label=f"{side.capitalize()} ankle"
+                  )
+
+                  selected = events[
+                      (events["side"] == side)
+                      & (events["axis_polarity"] == polarity)
+                  ]
+
+                  ax.scatter(
+                      selected["time_seconds"],
+                      selected["ankle_displacement"],
+                      color=colors[side],
+                      edgecolors="black",
+                      s=35,
+                      zorder=5
+                  )
+
+              ax.set_title(
+                  f"Project 2 - Candidate Events "
+                  f"(Polarity {polarity})"
+              )
+
+              ax.set_xlabel("Time (seconds)")
+
+              ax.set_ylabel(
+                  "Normalized ankle displacement"
+              )
+
+              ax.grid(alpha=0.25)
+              ax.legend()
+              fig.tight_layout()
+
+              fig.savefig(
+                  output / f"ankle_events_polarity_{polarity}.png",
+                  dpi=300
+              )
+
+              plt.close(fig)
+
+          fig, ax = plt.subplots(figsize=(16, 6))
+
+          for side in sides:
+
+              ax.plot(
+                  time,
+                  signals[f"{side}_knee_flexion_deg"],
+                  color=colors[side],
+                  label=f"{side.capitalize()} knee"
+              )
+
+          ax.set_title("Project 2 - Knee Flexion Estimates")
+          ax.set_xlabel("Time (seconds)")
+          ax.set_ylabel("Estimated knee flexion (degrees)")
+          ax.grid(alpha=0.25)
+          ax.legend()
+
+          fig.tight_layout()
+
+          fig.savefig(
+              output / "knee_flexion_reference.png",
+              dpi=300
+          )
+
+          plt.close(fig)
+
+          print("PROJECT 2 FOOT STRIKE DETECTION V2")
+          print("---------------------------------")
+          print("Frames:", TOTAL_FRAMES)
+          print("FPS:", FPS)
+          print(summary.to_string(index=False))
+          print("Both axis polarities are alternative hypotheses.")
+          print("Do not combine their event counts.")
+          print("All events require visual verification.")
+          print("Original files remain unchanged.")
+
+          PY
+
+      - name: Upload V2 results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-foot-strikes-v2
+          path: project_2_foot_strikes_v2/
