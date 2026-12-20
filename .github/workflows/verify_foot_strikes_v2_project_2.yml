@@ -1,0 +1,192 @@
+
+name: Verify Foot Strikes V2 Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-foot-strikes-v2:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install opencv-python-headless matplotlib numpy
+
+      - name: Generate visual comparison sheets
+        run: |
+          python <<'PY'
+          import cv2
+          import numpy as np
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          from pathlib import Path
+
+          VIDEO = Path(
+              "research/running_kinematics_2/"
+              "running_2_github.mp4"
+          )
+
+          OUTPUT = Path(
+              "foot_strike_v2_visual_verification"
+          )
+          OUTPUT.mkdir(exist_ok=True)
+
+          FPS = 25
+
+          comparisons = [
+              (75, "left", 78, "right"),
+              (95, "right", 97, "left"),
+              (116, "left", 117, "right"),
+              (133, "right", 136, "left"),
+              (152, "left", 156, "right")
+          ]
+
+          cap = cv2.VideoCapture(str(VIDEO))
+
+          if not cap.isOpened():
+              raise RuntimeError("Cannot open Project 2 video")
+
+          total_frames = int(
+              cap.get(cv2.CAP_PROP_FRAME_COUNT)
+          )
+
+          actual_fps = cap.get(cv2.CAP_PROP_FPS)
+
+          print("Video frames:", total_frames)
+          print("Video FPS:", actual_fps)
+
+          if total_frames != 484:
+              raise ValueError("Unexpected frame count")
+
+          if abs(actual_fps - FPS) > 0.1:
+              raise ValueError("Unexpected frame rate")
+
+          frames = []
+
+          while True:
+              success, image = cap.read()
+
+              if not success:
+                  break
+
+              frames.append(
+                  cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+              )
+
+          cap.release()
+
+          if len(frames) != total_frames:
+              raise ValueError("Incomplete video decoding")
+
+          for number, comparison in enumerate(
+              comparisons, start=1
+          ):
+              neg_frame, neg_side, pos_frame, pos_side = comparison
+
+              fig, axes = plt.subplots(
+                  2, 7,
+                  figsize=(28, 10)
+              )
+
+              candidates = [
+                  (-1, neg_frame, neg_side),
+                  (+1, pos_frame, pos_side)
+              ]
+
+              for row, candidate in enumerate(candidates):
+
+                  polarity, center, side = candidate
+
+                  for col, offset in enumerate(range(-3, 4)):
+
+                      frame_number = center + offset
+                      ax = axes[row, col]
+
+                      if not 0 <= frame_number < len(frames):
+                          ax.axis("off")
+                          continue
+
+                      ax.imshow(frames[frame_number])
+
+                      title = (
+                          f"Frame {frame_number:04d}\n"
+                          f"{frame_number / FPS:.2f} s"
+                      )
+
+                      if offset == 0:
+                          title += "\nDETECTED EVENT"
+
+                      ax.set_title(
+                          title,
+                          fontsize=13,
+                          color="red" if offset == 0 else "black",
+                          fontweight="bold"
+                      )
+
+                      ax.set_xticks([])
+                      ax.set_yticks([])
+
+                      for spine in ax.spines.values():
+                          spine.set_visible(offset == 0)
+                          spine.set_color("red")
+                          spine.set_linewidth(4)
+
+                      if col == 0:
+                          ax.set_ylabel(
+                              f"Polarity {polarity:+d}\n"
+                              f"Predicted {side.upper()}",
+                              fontsize=14,
+                              fontweight="bold"
+                          )
+
+              fig.suptitle(
+                  f"Project 2 - Foot Strike Comparison {number}\n"
+                  f"Negative: frame {neg_frame}, {neg_side} | "
+                  f"Positive: frame {pos_frame}, {pos_side}",
+                  fontsize=22,
+                  fontweight="bold"
+              )
+
+              plt.tight_layout(
+                  rect=[0.02, 0.02, 1, 0.88]
+              )
+
+              filename = (
+                  OUTPUT /
+                  f"comparison_{number:02d}.png"
+              )
+
+              fig.savefig(
+                  filename,
+                  dpi=180,
+                  bbox_inches="tight",
+                  facecolor="white"
+              )
+
+              plt.close(fig)
+
+              print("Created:", filename)
+
+          print("Visual comparison sheets generated successfully.")
+          print("Total comparisons:", len(comparisons))
+          print("Events remain unverified pending visual review.")
+
+          PY
+
+      - name: Upload visual verification results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-foot-strike-v2-verification
+          path: foot_strike_v2_visual_verification/
