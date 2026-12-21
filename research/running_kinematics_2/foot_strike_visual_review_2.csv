@@ -3,7 +3,7 @@ event_number,predicted_side,detected_frame,detected_time_seconds,estimated_conta
 2,right,41,1.64,39,40,1,moderate,preliminary
 3,left,59,2.36,59,60,1,moderate,preliminary
 4,right,78,3.12,77,78,1,moderate,preliminary
-5,left,97,3.88,,,1,,needs_recheck
+5,left,97,3.88,96,97,1,moderate,preliminary
 6,right,117,4.68,116,117,1,moderate,preliminary
 7,left,136,5.44,136,137,1,moderate,preliminary
 8,right,156,6.24,154,155,1,moderate,preliminary
