@@ -1,0 +1,82 @@
+name: Verify Leg Labels Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-leg-labels:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download existing Project 2 pose results
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-pose-results
+          run-id: 47389895769
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: pose_results
+
+      - name: Extract selected 2D pose images
+        run: |
+          python <<'PY'
+          from pathlib import Path
+          import shutil
+          import re
+
+          source = Path("pose_results")
+          output = Path("leg_label_review_2")
+          output.mkdir(exist_ok=True)
+
+          target_frames = set(range(55, 64))
+          target_frames.update(range(93, 102))
+
+          count = 0
+
+          for file in sorted(source.rglob("*")):
+              if not file.is_file():
+                  continue
+
+              if file.suffix.lower() not in [".jpg", ".jpeg", ".png"]:
+                  continue
+
+              if not any(
+                  "2d" in part.lower()
+                  for part in file.relative_to(source).parts
+              ):
+                  continue
+
+              numbers = re.findall(r"\d+", file.stem)
+              if not numbers:
+                  continue
+
+              frame = int(numbers[0])
+
+              if frame in target_frames:
+                  destination = output / f"frame_{frame:04d}_{file.name}"
+                  shutil.copy2(file, destination)
+                  print(f"Extracted: {file}")
+                  count += 1
+
+          print(f"Total images extracted: {count}")
+
+          if count == 0:
+              print("Available image paths:")
+              images = [
+                  p for p in source.rglob("*")
+                  if p.suffix.lower() in [".jpg", ".jpeg", ".png"]
+              ]
+              for file in images[:30]:
+                  print(file)
+              raise RuntimeError("No matching 2D images found.")
+          PY
+
+      - name: Upload selected review images
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-2-leg-label-review
+          path: leg_label_review_2/
+          if-no-files-found: error
