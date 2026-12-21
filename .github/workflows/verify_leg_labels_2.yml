@@ -31,8 +31,7 @@ jobs:
           output = Path("leg_label_review_2")
           output.mkdir(exist_ok=True)
 
-          target_frames = set(range(55, 64))
-          target_frames.update(range(93, 102))
+          target_frames = set(range(74, 83))
 
           count = 0
 
