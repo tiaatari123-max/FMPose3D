@@ -1,0 +1,523 @@
+name: Estimate Foot Off Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  estimate-foot-off:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install numpy pandas scipy matplotlib openpyxl
+
+      - name: Download Project 2 coordinates
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-coordinates
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47393602757
+          path: inputs/coordinates
+
+      - name: Download hip extension events
+        uses: actions/download-artifact@v4
+        with:
+          name: running-project-2-hip-extension-events
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 50525588687
+          path: inputs/extension
+
+      - name: Estimate foot-off events
+        run: |
+          python <<'PY'
+          import numpy as np
+          import pandas as pd
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+          from pathlib import Path
+          from scipy.signal import butter, sosfiltfilt, find_peaks
+
+          FPS = 25
+          TOTAL_FRAMES = 484
+          CUTOFF = 6
+
+          output = Path("project_2_estimated_foot_off")
+          output.mkdir(exist_ok=True)
+
+          def find_csv(folder, required):
+              matches = []
+
+              for path in Path(folder).rglob("*.csv"):
+                  df = pd.read_csv(path)
+                  df.columns = [
+                      str(c).strip().lower().replace(" ", "_")
+                      for c in df.columns
+                  ]
+
+                  if required.issubset(df.columns):
+                      matches.append((path, df))
+
+              if len(matches) != 1:
+                  raise ValueError(
+                      f"Expected one matching CSV in {folder}, "
+                      f"found {[str(p) for p, d in matches]}"
+                  )
+
+              return matches[0][1]
+
+          coordinates = find_csv(
+              "inputs/coordinates",
+              {"frame", "joint_index", "x", "y", "z"}
+          )
+
+          extension = find_csv(
+              "inputs/extension",
+              {"frame", "side", "event_number", "hip_angle_deg"}
+          )
+
+          for column in ["frame", "joint_index", "x", "y", "z"]:
+              coordinates[column] = pd.to_numeric(
+                  coordinates[column], errors="raise"
+              )
+
+          if coordinates.duplicated(
+              ["frame", "joint_index"]
+          ).any():
+              raise ValueError("Duplicate coordinates")
+
+          if set(coordinates["frame"]) != set(range(TOTAL_FRAMES)):
+              raise ValueError("Incomplete frame coverage")
+
+          if set(coordinates["joint_index"]) != set(range(17)):
+              raise ValueError("Unexpected joint indices")
+
+          coordinates = coordinates.sort_values(
+              ["frame", "joint_index"]
+          )
+
+          if len(coordinates) != TOTAL_FRAMES * 17:
+              raise ValueError("Incomplete coordinate data")
+
+          poses = coordinates[
+              ["x", "y", "z"]
+          ].to_numpy().reshape(TOTAL_FRAMES, 17, 3)
+
+          if not np.isfinite(poses).all():
+              raise ValueError("Invalid coordinates")
+
+          sos = butter(
+              4,
+              CUTOFF,
+              btype="lowpass",
+              fs=FPS,
+              output="sos"
+          )
+
+          poses = sosfiltfilt(sos, poses, axis=0)
+
+          pelvis = poses[:, 0]
+          right_hip = poses[:, 1]
+          left_hip = poses[:, 4]
+          thorax = poses[:, 8]
+
+          def normalize(v):
+              length = np.linalg.norm(
+                  v, axis=1, keepdims=True
+              )
+
+              if np.any(length < 1e-8):
+                  raise ValueError("Invalid body axis")
+
+              return v / length
+
+          lateral = normalize(left_hip - right_hip)
+
+          up = thorax - pelvis
+
+          up = up - np.sum(
+              up * lateral,
+              axis=1,
+              keepdims=True
+          ) * lateral
+
+          up = normalize(up)
+
+          forward = normalize(
+              np.cross(up, lateral)
+          )
+
+          # Negative polarity was selected as the
+          # provisional forward direction in Project 2.
+          forward = -forward
+
+          frames = np.arange(TOTAL_FRAMES)
+          time = frames / FPS
+
+          results = []
+
+          signals = pd.DataFrame({
+              "frame": frames,
+              "time_seconds": time
+          })
+
+          sides = {
+              "left": (4, 5, 6),
+              "right": (1, 2, 3)
+          }
+
+          extension["side"] = (
+              extension["side"]
+              .astype(str)
+              .str.strip()
+              .str.lower()
+              .replace({"l": "left", "r": "right"})
+          )
+
+          if not extension["side"].isin(sides).all():
+              raise ValueError("Invalid side labels")
+
+          extension["frame"] = pd.to_numeric(
+              extension["frame"], errors="raise"
+          )
+
+          if (
+              (extension["frame"] % 1 != 0).any()
+              or not extension["frame"].between(
+                  0, TOTAL_FRAMES - 1
+              ).all()
+          ):
+              raise ValueError("Invalid hip extension frames")
+
+          for side, indices in sides.items():
+
+              hip_index, knee_index, ankle_index = indices
+
+              hip = poses[:, hip_index]
+              knee = poses[:, knee_index]
+              ankle = poses[:, ankle_index]
+
+              relative_ankle = ankle - pelvis
+
+              leg_length = np.median(
+                  np.linalg.norm(hip - knee, axis=1)
+                  + np.linalg.norm(knee - ankle, axis=1)
+              )
+
+              if leg_length < 1e-8:
+                  raise ValueError("Invalid leg length")
+
+              displacement = np.sum(
+                  relative_ankle * forward,
+                  axis=1
+              ) / leg_length
+
+              displacement = sosfiltfilt(
+                  sos, displacement
+              )
+
+              velocity = np.gradient(
+                  displacement, 1 / FPS
+              )
+
+              vertical = np.sum(
+                  relative_ankle * up,
+                  axis=1
+              ) / leg_length
+
+              vertical = sosfiltfilt(sos, vertical)
+
+              vertical_velocity = np.gradient(
+                  vertical, 1 / FPS
+              )
+
+              signals[f"{side}_ankle_displacement"] = displacement
+              signals[f"{side}_ankle_velocity"] = velocity
+              signals[f"{side}_ankle_vertical"] = vertical
+              signals[f"{side}_ankle_vertical_velocity"] = vertical_velocity
+
+              # Rearward ankle displacement peaks are
+              # used as provisional foot-off proxies.
+
+              signal_range = (
+                  np.percentile(displacement, 95)
+                  - np.percentile(displacement, 5)
+              )
+
+              if signal_range < 1e-8:
+                  raise ValueError("Insufficient ankle motion")
+
+              peaks, properties = find_peaks(
+                  -displacement,
+                  distance=int(0.55 * FPS),
+                  prominence=0.15 * signal_range
+              )
+
+              side_events = extension[
+                  extension["side"] == side
+              ].sort_values("frame")
+
+              used_peaks = set()
+
+              for _, event in side_events.iterrows():
+
+                  reference = int(event["frame"])
+
+                  start = max(0, reference - 10)
+
+                  end = min(
+                      TOTAL_FRAMES - 1,
+                      reference + 5
+                  )
+
+                  candidates = [
+                      int(p) for p in peaks
+                      if start <= p <= end
+                      and int(p) not in used_peaks
+                  ]
+
+                  if not candidates:
+                      results.append({
+                          "side": side,
+                          "event_number": event["event_number"],
+                          "hip_extension_frame": reference,
+                          "hip_angle_deg": event["hip_angle_deg"],
+                          "foot_off_frame": np.nan,
+                          "foot_off_time_seconds": np.nan,
+                          "offset_from_hip_extension_s": np.nan,
+                          "verification_status": "no_candidate",
+                          "screening_status": "review_required",
+                          "method": "rearward_ankle_displacement_peak"
+                      })
+                      continue
+
+                  frame = min(
+                      candidates,
+                      key=lambda p: abs(p - reference)
+                  )
+
+                  used_peaks.add(frame)
+
+                  before = max(0, frame - 2)
+                  after = min(TOTAL_FRAMES - 1, frame + 2)
+
+                  reversal = bool(
+                      velocity[before] < 0
+                      and velocity[after] > 0
+                  )
+
+                  upward_motion = bool(
+                      vertical_velocity[after] > 0
+                  )
+
+                  screening = (
+                      "proxy_checks_passed"
+                      if reversal and upward_motion
+                      else "review_required"
+                  )
+
+                  results.append({
+                      "side": side,
+                      "event_number": event["event_number"],
+                      "hip_extension_frame": reference,
+                      "hip_angle_deg": event["hip_angle_deg"],
+                      "foot_off_frame": frame,
+                      "foot_off_time_seconds": frame / FPS,
+                      "offset_from_hip_extension_s":
+                          (frame - reference) / FPS,
+                      "ankle_velocity_before": velocity[before],
+                      "ankle_velocity_after": velocity[after],
+                      "vertical_velocity_after":
+                          vertical_velocity[after],
+                      "velocity_reversal": reversal,
+                      "upward_motion": upward_motion,
+                      "verification_status":
+                          "automatically_estimated_unverified",
+                      "screening_status": screening,
+                      "method": "rearward_ankle_displacement_peak"
+                  })
+
+          results = pd.DataFrame(results)
+
+          if results.empty:
+              raise ValueError("No hip extension events found")
+
+          results = results.sort_values(
+              ["foot_off_frame", "side"],
+              na_position="last"
+          ).reset_index(drop=True)
+
+          valid = results[
+              results["foot_off_frame"].notna()
+          ].copy()
+
+          valid["foot_off_frame"] = (
+              valid["foot_off_frame"].astype(int)
+          )
+
+          valid["frame"] = valid["foot_off_frame"]
+
+          valid["time_seconds"] = (
+              valid["frame"] / FPS
+          )
+
+          summary = results.groupby([
+              "side",
+              "verification_status",
+              "screening_status"
+          ]).size().reset_index(name="event_count")
+
+          results.to_csv(
+              output / "foot_off_all_candidates.csv",
+              index=False
+          )
+
+          valid.to_csv(
+              output / "estimated_foot_off_events.csv",
+              index=False
+          )
+
+          signals.to_csv(
+              output / "foot_off_movement_signals.csv",
+              index=False
+          )
+
+          summary.to_csv(
+              output / "foot_off_summary.csv",
+              index=False
+          )
+
+          with pd.ExcelWriter(
+              output / "estimated_foot_off_project_2.xlsx",
+              engine="openpyxl"
+          ) as writer:
+
+              valid.to_excel(
+                  writer,
+                  sheet_name="Estimated Foot Off",
+                  index=False
+              )
+
+              results.to_excel(
+                  writer,
+                  sheet_name="All Candidates",
+                  index=False
+              )
+
+              summary.to_excel(
+                  writer,
+                  sheet_name="Summary",
+                  index=False
+              )
+
+              signals.to_excel(
+                  writer,
+                  sheet_name="Movement Signals",
+                  index=False
+              )
+
+              for ws in writer.book.worksheets:
+                  ws.freeze_panes = "A2"
+                  ws.auto_filter.ref = ws.dimensions
+
+          for side, color in [
+              ("left", "blue"),
+              ("right", "red")
+          ]:
+
+              fig, ax = plt.subplots(figsize=(16, 5))
+
+              displacement = signals[
+                  f"{side}_ankle_displacement"
+              ].to_numpy()
+
+              ax.plot(
+                  time,
+                  displacement,
+                  color=color,
+                  label="Ankle displacement"
+              )
+
+              selected = valid[valid["side"] == side]
+
+              event_frames = selected[
+                  "foot_off_frame"
+              ].to_numpy(dtype=int)
+
+              ax.scatter(
+                  event_frames / FPS,
+                  displacement[event_frames],
+                  color="black",
+                  marker="v",
+                  s=65,
+                  label="Estimated foot-off",
+                  zorder=5
+              )
+
+              references = extension[
+                  extension["side"] == side
+              ]["frame"].to_numpy(dtype=int)
+
+              ax.scatter(
+                  references / FPS,
+                  displacement[references],
+                  color="green",
+                  marker="x",
+                  label="Maximum hip extension",
+                  zorder=4
+              )
+
+              ax.set_title(
+                  f"Project 2 - {side.title()} "
+                  "Estimated Foot-Off Events"
+              )
+
+              ax.set_xlabel("Time (seconds)")
+
+              ax.set_ylabel(
+                  "Body-relative ankle displacement "
+                  "(normalized by leg length)"
+              )
+
+              ax.grid(alpha=0.25)
+              ax.legend()
+
+              fig.tight_layout()
+
+              fig.savefig(
+                  output / f"{side}_estimated_foot_off.png",
+                  dpi=300
+              )
+
+              plt.close(fig)
+
+          print("PROJECT 2 FOOT-OFF ESTIMATION")
+          print(summary.to_string(index=False))
+          print("Total estimated events:", len(valid))
+          print("Missing candidates:", len(results) - len(valid))
+          print("All estimates remain unverified.")
+          print("Ankle displacement is a proxy for foot-off.")
+          print("Ground contact is not directly measured.")
+
+          PY
+
+      - name: Upload estimated foot-off results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-estimated-foot-off
+          path: project_2_estimated_foot_off/
+          if-no-files-found: error
