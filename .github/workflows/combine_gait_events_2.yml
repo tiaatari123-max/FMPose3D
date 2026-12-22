@@ -1,4 +1,3 @@
-
 name: Combine Gait Events Project 2
 
 on:
@@ -24,46 +23,60 @@ jobs:
       - name: Install dependencies
         run: pip install pandas numpy openpyxl
 
-      - name: Retrieve Project 2 results
+      - name: Download updated Project 2 results
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          download_results() {
-            workflow="$1"
-            destination="$2"
+          mkdir -p inputs/strikes
+          mkdir -p inputs/foot_off
+          mkdir -p inputs/extension
+          mkdir -p inputs/angles
 
-            run_id=$(gh run list \
-              --workflow "$workflow" \
-              --branch main \
-              --status success \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[0].databaseId')
+          gh run download 50940649679 \
+            --name running-project-2-foot-strike-review \
+            --dir inputs/strikes
 
-            if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
-              echo "No successful run found for $workflow"
-              exit 1
-            fi
+          gh run download 50944727880 \
+            --name running-project-2-estimated-foot-off \
+            --dir inputs/foot_off
 
-            echo "$workflow: $run_id"
-            mkdir -p "$destination"
-            gh run download "$run_id" --dir "$destination"
-          }
+          gh run download 50525588687 \
+            --name running-project-2-hip-extension-events \
+            --dir inputs/extension
 
-          download_results detect_foot_strikes_2.yml inputs/strikes
-          download_results detect_max_hip_extension_2.yml inputs/extension
-          download_results filter_joint_angles_2.yml inputs/angles
+          angle_run=$(gh run list \
+            --workflow filter_joint_angles_2.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
 
-          find inputs -name "*.csv"
+          if [ -z "$angle_run" ] || [ "$angle_run" = "null" ]; then
+            echo "No successful filtered angle run found"
+            exit 1
+          fi
 
-      - name: Combine gait events
+          gh run download "$angle_run" \
+            --dir inputs/angles
+
+          echo "Filtered angle run: $angle_run"
+
+          printf 'source,run_id\nfoot_strikes,50940649679\nfoot_off,50944727880\nhip_extension,50525588687\nfiltered_angles,%s\n' \
+            "$angle_run" > source_runs.csv
+
+          find inputs -type f
+
+      - name: Combine Project 2 gait events
         run: |
           python <<'PY'
           import pandas as pd
           import numpy as np
           from pathlib import Path
+          from openpyxl.styles import Font, PatternFill
+          from openpyxl.utils import get_column_letter
 
           FPS = 25
           TOTAL_FRAMES = 484
@@ -71,7 +84,9 @@ jobs:
           output = Path("project_2_combined_results")
           output.mkdir(exist_ok=True)
 
-          def normalize_columns(df):
+          def normalize(df):
+              df = df.copy()
+
               df.columns = [
                   str(c).strip().lower().replace(" ", "_")
                   for c in df.columns
@@ -88,70 +103,21 @@ jobs:
               }
 
               return df.rename(columns={
-                  old: new for old, new in aliases.items()
-                  if old in df.columns and new not in df.columns
+                  old: new
+                  for old, new in aliases.items()
+                  if old in df.columns
+                  and new not in df.columns
               })
-
-          def read_events(path, event_type, status):
-              df = normalize_columns(pd.read_csv(path))
-
-              if event_type == "foot_off":
-                  if "foot_off_frame" in df.columns:
-                      df["frame"] = df["foot_off_frame"]
-
-              if event_type == "maximum_hip_extension":
-                  if "hip_extension_frame" in df.columns:
-                      df["frame"] = df["hip_extension_frame"]
-                  elif "max_hip_extension_frame" in df.columns:
-                      df["frame"] = df["max_hip_extension_frame"]
-
-              required = {"frame", "side"}
-
-              if not required.issubset(df.columns):
-                  raise ValueError(
-                      f"Unexpected columns in {path}: "
-                      f"{list(df.columns)}"
-                  )
-
-              df["frame"] = pd.to_numeric(
-                  df["frame"], errors="raise"
-              )
-
-              if (
-                  (df["frame"] % 1 != 0).any()
-                  or not df["frame"].between(
-                      0, TOTAL_FRAMES - 1
-                  ).all()
-              ):
-                  raise ValueError(f"Invalid frames in {path}")
-
-              df["frame"] = df["frame"].astype(int)
-              df["side"] = df["side"].astype(str).str.strip().str.lower()
-
-              df["side"] = df["side"].replace({
-                  "r": "right",
-                  "l": "left"
-              })
-
-              if not df["side"].isin(["left", "right"]).all():
-                  raise ValueError(f"Invalid side labels in {path}")
-
-              df["time_seconds"] = df["frame"] / FPS
-              df["event_type"] = event_type
-              df["source_file"] = str(path)
-
-              if "status" in df.columns:
-                  df["original_status"] = df["status"]
-
-              df["verification_status"] = status
-
-              return df
 
           def find_csv(folder, preferred):
               files = list(Path(folder).rglob("*.csv"))
 
               for name in preferred:
-                  matches = [f for f in files if f.name == name]
+                  matches = [
+                      f for f in files
+                      if f.name == name
+                  ]
+
                   if len(matches) == 1:
                       return matches[0]
 
@@ -159,14 +125,161 @@ jobs:
                   return files[0]
 
               raise ValueError(
-                  f"Cannot uniquely identify CSV in {folder}: "
-                  f"{[str(f) for f in files]}"
+                  f"Cannot identify CSV in {folder}: {files}"
               )
 
-          strikes_path = find_csv(
+          def find_workbook(folder, sheet):
+              matches = []
+
+              for file in Path(folder).rglob("*.xlsx"):
+                  with pd.ExcelFile(file) as workbook:
+                      if sheet in workbook.sheet_names:
+                          matches.append(file)
+
+              if len(matches) != 1:
+                  raise ValueError(
+                      f"Cannot identify workbook for {sheet}: "
+                      f"{matches}"
+                  )
+
+              return matches[0]
+
+          def prepare_events(df, event_type, source):
+              df = normalize(df)
+
+              if not {"frame", "side"}.issubset(df.columns):
+                  raise ValueError(
+                      f"Missing frame or side in {source}"
+                  )
+
+              df["frame"] = pd.to_numeric(
+                  df["frame"], errors="raise"
+              )
+
+              valid = df["frame"].dropna()
+
+              if (
+                  (valid % 1 != 0).any()
+                  or not valid.between(
+                      0, TOTAL_FRAMES - 1
+                  ).all()
+              ):
+                  raise ValueError(
+                      f"Invalid frame numbers in {source}"
+                  )
+
+              df["frame"] = df["frame"].astype("Int64")
+
+              df["side"] = (
+                  df["side"]
+                  .astype(str)
+                  .str.strip()
+                  .str.lower()
+                  .replace({"l": "left", "r": "right"})
+              )
+
+              if not df["side"].isin(
+                  ["left", "right"]
+              ).all():
+                  raise ValueError(
+                      f"Invalid side labels in {source}"
+                  )
+
+              df["time_seconds"] = df["frame"] / FPS
+              df["event_type"] = event_type
+              df["source_file"] = str(source)
+
+              return df
+
+          # -----------------------------------
+          # 1. UPDATED FOOT STRIKE EVENTS
+          # -----------------------------------
+
+          strikes_path = find_workbook(
               "inputs/strikes",
-              ["candidate_foot_strikes.csv"]
+              "Original Candidates"
           )
+
+          strikes = normalize(
+              pd.read_excel(
+                  strikes_path,
+                  sheet_name="Original Candidates"
+              )
+          )
+
+          strikes["axis_polarity"] = pd.to_numeric(
+              strikes["axis_polarity"],
+              errors="raise"
+          )
+
+          strikes = strikes[
+              strikes["axis_polarity"] == -1
+          ].copy()
+
+          if len(strikes) != 25:
+              raise ValueError(
+                  f"Expected 25 foot strike candidates, "
+                  f"found {len(strikes)}"
+              )
+
+          strikes = prepare_events(
+              strikes,
+              "foot_strike",
+              strikes_path
+          )
+
+          strikes["verification_status"] = (
+              "automatically_detected_unverified"
+          )
+
+          # -----------------------------------
+          # 2. ESTIMATED FOOT OFF EVENTS
+          # -----------------------------------
+
+          foot_off_path = find_workbook(
+              "inputs/foot_off",
+              "Estimated Foot Off"
+          )
+
+          foot_off = normalize(
+              pd.read_excel(
+                  foot_off_path,
+                  sheet_name="Estimated Foot Off"
+              )
+          )
+
+          if "foot_off_frame" in foot_off.columns:
+              foot_off["frame"] = foot_off["foot_off_frame"]
+
+          foot_off = prepare_events(
+              foot_off,
+              "foot_off",
+              foot_off_path
+          )
+
+          if foot_off["frame"].isna().any():
+              raise ValueError(
+                  "Unexpected missing frame in estimated events"
+              )
+
+          if "verification_status" not in foot_off.columns:
+              foot_off["verification_status"] = (
+                  "automatically_estimated_unverified"
+              )
+
+          if "screening_status" not in foot_off.columns:
+              raise ValueError(
+                  "Foot-off screening status is missing"
+              )
+
+          if "event_number" not in foot_off.columns:
+              raise ValueError(
+                  "Foot-off event numbers are missing"
+              )
+
+          # -----------------------------------
+          # 3. MAXIMUM HIP EXTENSION EVENTS
+          # -----------------------------------
 
           extension_path = find_csv(
               "inputs/extension",
@@ -177,6 +290,123 @@ jobs:
               ]
           )
 
+          extension = normalize(
+              pd.read_csv(extension_path)
+          )
+
+          if "hip_extension_frame" in extension.columns:
+              extension["frame"] = (
+                  extension["hip_extension_frame"]
+              )
+
+          elif "max_hip_extension_frame" in extension.columns:
+              extension["frame"] = (
+                  extension["max_hip_extension_frame"]
+              )
+
+          extension = prepare_events(
+              extension,
+              "maximum_hip_extension",
+              extension_path
+          )
+
+          if "verification_status" in extension.columns:
+              extension["original_verification_status"] = (
+                  extension["verification_status"]
+              )
+
+          extension["verification_status"] = (
+              "automated_review_required"
+          )
+
+          # -----------------------------------
+          # 4. PRESERVE MISSING FOOT OFF EVENTS
+          # -----------------------------------
+
+          def event_keys(df):
+              numbers = pd.to_numeric(
+                  df["event_number"],
+                  errors="raise"
+              )
+
+              if (
+                  numbers.isna().any()
+                  or (numbers % 1 != 0).any()
+              ):
+                  raise ValueError("Invalid event numbers")
+
+              keys = list(zip(
+                  df["side"],
+                  numbers.astype(int)
+              ))
+
+              if len(keys) != len(set(keys)):
+                  raise ValueError("Duplicate event identifiers")
+
+              return set(keys)
+
+          if "event_number" not in extension.columns:
+              raise ValueError(
+                  "Hip extension event numbers are missing"
+              )
+
+          expected = event_keys(extension)
+          detected = event_keys(foot_off)
+
+          if not detected.issubset(expected):
+              raise ValueError(
+                  "Foot-off and hip extension IDs do not match"
+              )
+
+          missing_keys = expected - detected
+
+          missing_rows = []
+
+          for side, number in sorted(missing_keys):
+              missing_rows.append({
+                  "side": side,
+                  "event_number": number,
+                  "frame": pd.NA,
+                  "time_seconds": pd.NA,
+                  "event_type": "foot_off",
+                  "verification_status": "no_candidate",
+                  "screening_status": "review_required",
+                  "source_file": str(foot_off_path)
+              })
+
+          missing = pd.DataFrame(
+              missing_rows,
+              columns=[
+                  "side",
+                  "event_number",
+                  "frame",
+                  "time_seconds",
+                  "event_type",
+                  "verification_status",
+                  "screening_status",
+                  "source_file"
+              ]
+          )
+
+          if len(foot_off) != 21 or len(missing) != 3:
+              raise ValueError(
+                  "Foot-off counts differ from the reviewed summary"
+              )
+
+          if not missing["side"].eq("right").all():
+              raise ValueError(
+                  "Missing event sides differ from reviewed summary"
+              )
+
+          foot_off = pd.concat(
+              [foot_off, missing],
+              ignore_index=True
+          )
+
+          # -----------------------------------
+          # 5. FILTERED JOINT ANGLES
+          # -----------------------------------
+
           angles_path = find_csv(
               "inputs/angles",
               [
@@ -186,54 +416,31 @@ jobs:
               ]
           )
 
-          foot_off_path = Path(
-              "research/running_kinematics_2/"
-              "manual_foot_off_events.csv"
-          )
-
-          strikes = read_events(
-              strikes_path,
-              "foot_strike",
-              "unverified"
-          )
-
-          foot_off = read_events(
-              foot_off_path,
-              "foot_off",
-              "manually_reviewed"
-          )
-
-          extension = read_events(
-              extension_path,
-              "maximum_hip_extension",
-              "automated_review_required"
-          )
-
-          events = pd.concat(
-              [strikes, foot_off, extension],
-              ignore_index=True
-          )
-
-          events = events.sort_values(
-              ["frame", "side", "event_type"]
-          ).reset_index(drop=True)
-
-          angles = normalize_columns(
+          angles = normalize(
               pd.read_csv(angles_path)
           )
 
           if "frame" not in angles.columns:
-              raise ValueError("Angle data has no frame column")
+              raise ValueError(
+                  "Angle data has no frame column"
+              )
 
           angles["frame"] = pd.to_numeric(
-              angles["frame"], errors="raise"
+              angles["frame"],
+              errors="raise"
           )
 
           if angles["frame"].duplicated().any():
-              raise ValueError("Duplicate frames in angle data")
+              raise ValueError(
+                  "Duplicate angle frames"
+              )
 
           if set(angles["frame"]) != set(range(TOTAL_FRAMES)):
-              raise ValueError("Angle frame coverage is incomplete")
+              raise ValueError(
+                  "Incomplete angle frame coverage"
+              )
+
+          angles["frame"] = angles["frame"].astype("Int64")
 
           angle_columns = [
               c for c in angles.columns
@@ -242,34 +449,119 @@ jobs:
           ]
 
           if not angle_columns:
-              raise ValueError("No numeric hip or knee angles found")
+              raise ValueError(
+                  "No numeric hip or knee angles found"
+              )
+
+          angle_data = angles[
+              ["frame"] + angle_columns
+          ].copy()
+
+          angle_data = angle_data.rename(
+              columns={
+                  c: f"filtered_{c}"
+                  for c in angle_columns
+              }
+          )
+
+          # -----------------------------------
+          # 6. COMBINE ALL GAIT EVENTS
+          # -----------------------------------
+
+          events = pd.concat(
+              [strikes, foot_off, extension],
+              ignore_index=True
+          )
+
+          events["frame"] = events["frame"].astype("Int64")
 
           combined = events.merge(
-              angles[["frame"] + angle_columns],
+              angle_data,
               on="frame",
               how="left",
-              validate="many_to_one",
-              suffixes=("", "_filtered")
+              validate="many_to_one"
           )
+
+          combined = combined.sort_values(
+              ["frame", "side", "event_type"],
+              na_position="last"
+          ).reset_index(drop=True)
 
           first_columns = [
               "frame",
               "time_seconds",
               "side",
               "event_type",
-              "verification_status"
+              "verification_status",
+              "screening_status"
           ]
+
+          for column in first_columns:
+              if column not in combined.columns:
+                  combined[column] = pd.NA
 
           remaining = [
               c for c in combined.columns
               if c not in first_columns
           ]
 
-          combined = combined[first_columns + remaining]
+          combined = combined[
+              first_columns + remaining
+          ]
+
+          # -----------------------------------
+          # 7. SUMMARY TABLES
+          # -----------------------------------
 
           summary = combined.groupby(
-              ["event_type", "side", "verification_status"]
+              [
+                  "event_type",
+                  "side",
+                  "verification_status",
+                  "screening_status"
+              ],
+              dropna=False
           ).size().reset_index(name="event_count")
+
+          overview = pd.DataFrame({
+              "measurement": [
+                  "Video frames",
+                  "Frames per second",
+                  "Foot strike candidates",
+                  "Estimated foot off events",
+                  "Missing foot off events",
+                  "Maximum hip extension events",
+                  "Total event records"
+              ],
+              "value": [
+                  TOTAL_FRAMES,
+                  FPS,
+                  len(strikes),
+                  int(foot_off["frame"].notna().sum()),
+                  len(missing),
+                  len(extension),
+                  len(combined)
+              ]
+          })
+
+          notes = pd.DataFrame({
+              "research_notes": [
+                  "Project 2 only.",
+                  "Foot strikes are automated candidates.",
+                  "Foot-off events are estimated using movement proxies.",
+                  "Maximum hip extension events require review.",
+                  "Passing screening does not establish accuracy.",
+                  "Missing foot-off frames are intentionally blank.",
+                  "Missing events have no assigned joint angles.",
+                  "Joint angles are markerless pose estimates.",
+                  "Results are preliminary and not clinically validated.",
+                  "Manual verification is required before confirmed gait analysis."
+              ]
+          })
+
+          # -----------------------------------
+          # 8. EXPORT CSV FILES
+          # -----------------------------------
 
           combined.to_csv(
               output / "combined_gait_events_project_2.csv",
@@ -281,27 +573,134 @@ jobs:
               index=False
           )
 
+          missing.to_csv(
+              output / "missing_foot_off_events_project_2.csv",
+              index=False
+          )
+
+          overview.to_csv(
+              output / "project_2_overview.csv",
+              index=False
+          )
+
+          sources = pd.read_csv("source_runs.csv")
+
+          sources.to_csv(
+              output / "source_runs.csv",
+              index=False
+          )
+
+          # -----------------------------------
+          # 9. CREATE MASTER EXCEL WORKBOOK
+          # -----------------------------------
+
+          excel_path = (
+              output / "combined_gait_events_project_2.xlsx"
+          )
+
           with pd.ExcelWriter(
-              output / "combined_gait_events_project_2.xlsx",
+              excel_path,
               engine="openpyxl"
           ) as writer:
-              combined.to_excel(
-                  writer, sheet_name="Gait Events", index=False
-              )
-              summary.to_excel(
-                  writer, sheet_name="Event Summary", index=False
+
+              overview.to_excel(
+                  writer,
+                  sheet_name="Overview",
+                  index=False
               )
 
-          print("PROJECT 2 GAIT EVENT SUMMARY")
+              combined.to_excel(
+                  writer,
+                  sheet_name="All Gait Events",
+                  index=False
+              )
+
+              strikes.to_excel(
+                  writer,
+                  sheet_name="Foot Strikes",
+                  index=False
+              )
+
+              foot_off.to_excel(
+                  writer,
+                  sheet_name="Estimated Foot Off",
+                  index=False
+              )
+
+              extension.to_excel(
+                  writer,
+                  sheet_name="Hip Extension",
+                  index=False
+              )
+
+              missing.to_excel(
+                  writer,
+                  sheet_name="Missing Events",
+                  index=False
+              )
+
+              summary.to_excel(
+                  writer,
+                  sheet_name="Event Summary",
+                  index=False
+              )
+
+              notes.to_excel(
+                  writer,
+                  sheet_name="Research Notes",
+                  index=False
+              )
+
+              sources.to_excel(
+                  writer,
+                  sheet_name="Source Runs",
+                  index=False
+              )
+
+              for ws in writer.book.worksheets:
+                  ws.freeze_panes = "A2"
+                  ws.auto_filter.ref = ws.dimensions
+
+                  for cell in ws[1]:
+                      cell.font = Font(
+                          bold=True,
+                          color="FFFFFF"
+                      )
+
+                      cell.fill = PatternFill(
+                          "solid",
+                          fgColor="17365D"
+                      )
+
+                  for col in ws.columns:
+                      letter = get_column_letter(
+                          col[0].column
+                      )
+
+                      width = max(
+                          len(str(cell.value))
+                          if cell.value is not None
+                          else 0
+                          for cell in col
+                      )
+
+                      ws.column_dimensions[letter].width = min(
+                          max(width + 3, 14),
+                          100
+                      )
+
+          print("PROJECT 2 COMBINED RESULTS")
+          print(overview.to_string(index=False))
           print(summary.to_string(index=False))
-          print(f"Total event records: {len(combined)}")
-          print("Angle columns:", angle_columns)
-          print("Results are preliminary until verification.")
+          print("Missing foot-off events:", len(missing))
+          print("Excel workbook created:", excel_path)
+          print("All results remain preliminary.")
 
           PY
 
-      - name: Upload combined results
+      - name: Upload combined gait events
         uses: actions/upload-artifact@v4
         with:
           name: running-project-2-combined-gait-events
           path: project_2_combined_results/
+          if-no-files-found: error
