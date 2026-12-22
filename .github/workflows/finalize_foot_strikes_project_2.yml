@@ -75,7 +75,7 @@ jobs:
           for file in files:
               workbook = pd.ExcelFile(file)
 
-              if "Polarity Positive" in workbook.sheet_names:
+              if "Polarity Negative" in workbook.sheet_names:
                   matches.append(file)
 
           if len(matches) != 1:
@@ -87,7 +87,7 @@ jobs:
 
           candidates = pd.read_excel(
               source,
-              sheet_name="Polarity Positive"
+              sheet_name="Polarity Negative"
           )
 
           candidates.columns = [
@@ -112,7 +112,7 @@ jobs:
           )
 
           candidates = candidates[
-              candidates["axis_polarity"] == 1
+              candidates["axis_polarity"] == -1
           ].copy()
 
           candidates["frame"] = pd.to_numeric(
@@ -288,7 +288,7 @@ jobs:
                   "predicted_side": side,
                   "detected_frame": frame_number,
                   "detected_time_seconds": frame_number / FPS,
-                  "axis_polarity": 1,
+                  "axis_polarity": -1,
                   "verified_frame": "",
                   "verified_side": "",
                   "verified_time_seconds": "",
@@ -314,7 +314,7 @@ jobs:
           )
 
           candidates.to_csv(
-              output / "positive_polarity_candidates.csv",
+             output / "negative_polarity_candidates.csv",
               index=False
           )
 
