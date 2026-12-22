@@ -1,0 +1,940 @@
+
+name: Analyze Gait Cycles Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  analyze-gait-cycles:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install pandas numpy matplotlib openpyxl
+
+      - name: Download Project 2 results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          combined_run=$(gh run list \
+            --workflow combine_gait_events_2.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -z "$combined_run" ] || [ "$combined_run" = "null" ]; then
+            echo "No successful combined gait events run found"
+            exit 1
+          fi
+
+          gh run download "$combined_run" \
+            --name running-project-2-combined-gait-events \
+            --dir inputs/combined
+
+          angle_run=$(python -c "import pandas as pd; d=pd.read_csv('inputs/combined/source_runs.csv'); print(int(d.loc[d['source']=='filtered_angles','run_id'].iloc[0]))")
+
+          gh run download "$angle_run" \
+            --dir inputs/angles
+
+          printf 'source,run_id\ncombined_events,%s\nfiltered_angles,%s\n' \
+            "$combined_run" "$angle_run" > source_runs.csv
+
+          find inputs -name "*.csv"
+
+      - name: Analyze and normalize gait cycles
+        run: |
+          python <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          import numpy as np
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+          from openpyxl.styles import Font, PatternFill
+          from openpyxl.utils import get_column_letter
+
+          FPS = 25
+          TOTAL_FRAMES = 484
+
+          output = Path("project_2_gait_analysis")
+          output.mkdir(exist_ok=True)
+
+          graphs = output / "graphs"
+          graphs.mkdir(exist_ok=True)
+
+          def normalize_columns(df):
+              df = df.copy()
+
+              df.columns = [
+                  str(c).strip().lower().replace(" ", "_")
+                  for c in df.columns
+              ]
+
+              return df.rename(columns={
+                  c: "frame"
+                  for c in ["frame_number", "frame_index"]
+                  if c in df.columns and "frame" not in df.columns
+              })
+
+          # -----------------------------------
+          # 1. LOAD COMBINED GAIT EVENTS
+          # -----------------------------------
+
+          event_path = Path(
+              "inputs/combined/"
+              "combined_gait_events_project_2.csv"
+          )
+
+          events = normalize_columns(
+              pd.read_csv(event_path)
+          )
+
+          required = {
+              "frame",
+              "side",
+              "event_type",
+              "verification_status",
+              "screening_status"
+          }
+
+          if not required.issubset(events.columns):
+              raise ValueError(
+                  "Required gait event columns missing"
+              )
+
+          events["frame"] = pd.to_numeric(
+              events["frame"],
+              errors="raise"
+          )
+
+          valid_frames = events["frame"].dropna()
+
+          if (
+              (valid_frames % 1 != 0).any()
+              or not valid_frames.between(
+                  0, TOTAL_FRAMES - 1
+              ).all()
+          ):
+              raise ValueError("Invalid event frames")
+
+          strikes = events[
+              (events["event_type"] == "foot_strike")
+              & events["frame"].notna()
+          ].copy()
+
+          strikes = strikes.sort_values("frame")
+
+          if len(strikes) != 25:
+              raise ValueError(
+                  f"Expected 25 strike candidates, found {len(strikes)}"
+              )
+
+          if strikes["frame"].duplicated().any():
+              raise ValueError("Duplicate strike frames")
+
+          foot_off = events[
+              (events["event_type"] == "foot_off")
+              & events["frame"].notna()
+              & (
+                  events["screening_status"]
+                  == "proxy_checks_passed"
+              )
+          ].copy()
+
+          extension = events[
+              (events["event_type"] == "maximum_hip_extension")
+              & events["frame"].notna()
+          ].copy()
+
+          # -----------------------------------
+          # 2. LOAD FILTERED JOINT ANGLES
+          # -----------------------------------
+
+          files = list(
+              Path("inputs/angles").rglob("*.csv")
+          )
+
+          preferred = [
+              "filtered_joint_angles.csv",
+              "filtered_joint_angles_project_2.csv",
+              "filtered_hip_knee_angles.csv"
+          ]
+
+          angle_path = None
+
+          for name in preferred:
+              matches = [
+                  f for f in files if f.name == name
+              ]
+
+              if len(matches) == 1:
+                  angle_path = matches[0]
+                  break
+
+          if angle_path is None:
+              if len(files) == 1:
+                  angle_path = files[0]
+              else:
+                  raise ValueError(
+                      f"Cannot identify angle CSV: {files}"
+                  )
+
+          angles = normalize_columns(
+              pd.read_csv(angle_path)
+          )
+
+          angles["frame"] = pd.to_numeric(
+              angles["frame"],
+              errors="raise"
+          )
+
+          if angles["frame"].duplicated().any():
+              raise ValueError("Duplicate angle frames")
+
+          if set(angles["frame"]) != set(range(TOTAL_FRAMES)):
+              raise ValueError(
+                  "Angle data must contain all 484 frames"
+              )
+
+          angles["frame"] = angles["frame"].astype(int)
+
+          angles = angles.sort_values("frame")
+
+          angle_columns = [
+              c for c in angles.columns
+              if ("hip" in c or "knee" in c)
+              and "deg" in c
+              and pd.api.types.is_numeric_dtype(angles[c])
+          ]
+
+          if not angle_columns:
+              raise ValueError(
+                  "No numeric hip or knee angle columns found"
+              )
+
+          print("Angle columns:", angle_columns)
+
+          # -----------------------------------
+          # 3. STEP DURATION AND CADENCE
+          # -----------------------------------
+
+          step_rows = []
+
+          ordered = strikes.reset_index(drop=True)
+
+          for i in range(1, len(ordered)):
+
+              previous = ordered.iloc[i - 1]
+              current = ordered.iloc[i]
+
+              start = int(previous["frame"])
+              end = int(current["frame"])
+
+              duration = (end - start) / FPS
+
+              alternating = (
+                  previous["side"] != current["side"]
+              )
+
+              step_rows.append({
+                  "step_number": i,
+                  "start_side": previous["side"],
+                  "end_side": current["side"],
+                  "start_frame": start,
+                  "end_frame": end,
+                  "step_duration_seconds": duration,
+                  "estimated_cadence_steps_per_min":
+                      60 / duration
+                      if duration > 0 and alternating
+                      else np.nan,
+                  "alternating_sides": alternating,
+                  "verification_status":
+                      "preliminary_unverified"
+              })
+
+          steps = pd.DataFrame(step_rows)
+
+          # -----------------------------------
+          # 4. COMPLETE GAIT CYCLES
+          # -----------------------------------
+
+          cycle_rows = []
+          normalized_rows = []
+
+          percent_grid = np.linspace(0, 100, 101)
+
+          for side in ["left", "right"]:
+
+              side_strikes = strikes[
+                  strikes["side"] == side
+              ].sort_values("frame")
+
+              strike_frames = (
+                  side_strikes["frame"]
+                  .astype(int)
+                  .tolist()
+              )
+
+              for i in range(len(strike_frames) - 1):
+
+                  start = strike_frames[i]
+                  end = strike_frames[i + 1]
+
+                  cycle_id = f"{side}_{i + 1:02d}"
+
+                  stride_duration = (
+                      end - start
+                  ) / FPS
+
+                  if stride_duration <= 0:
+                      continue
+
+                  opposite = strikes[
+                      (strikes["side"] != side)
+                      & (strikes["frame"] > start)
+                      & (strikes["frame"] < end)
+                  ]
+
+                  cycle_valid = len(opposite) == 1
+
+                  off_candidates = foot_off[
+                      (foot_off["side"] == side)
+                      & (foot_off["frame"] > start)
+                      & (foot_off["frame"] < end)
+                  ]
+
+                  off_frame = np.nan
+                  stance = np.nan
+                  swing = np.nan
+                  stance_pct = np.nan
+                  swing_pct = np.nan
+
+                  phase_status = (
+                      "missing_or_ambiguous_foot_off"
+                  )
+
+                  if not cycle_valid:
+                      phase_status = (
+                          "irregular_strike_sequence"
+                      )
+
+                  elif len(off_candidates) == 1:
+
+                      off_frame = int(
+                          off_candidates.iloc[0]["frame"]
+                      )
+
+                      stance = (
+                          off_frame - start
+                      ) / FPS
+
+                      swing = (
+                          end - off_frame
+                      ) / FPS
+
+                      stance_pct = (
+                          stance / stride_duration
+                      ) * 100
+
+                      swing_pct = (
+                          swing / stride_duration
+                      ) * 100
+
+                      phase_status = (
+                          "proxy_estimated_unverified"
+                      )
+
+                  hip_candidates = extension[
+                      (extension["side"] == side)
+                      & (extension["frame"] >= start)
+                      & (extension["frame"] < end)
+                  ]
+
+                  hip_frame = np.nan
+                  hip_percent = np.nan
+
+                  if len(hip_candidates) == 1:
+
+                      hip_frame = int(
+                          hip_candidates.iloc[0]["frame"]
+                      )
+
+                      hip_percent = (
+                          (hip_frame - start)
+                          / (end - start)
+                      ) * 100
+
+                  cycle_rows.append({
+                      "cycle_id": cycle_id,
+                      "side": side,
+                      "cycle_number": i + 1,
+                      "start_frame": start,
+                      "end_frame": end,
+                      "start_time_seconds": start / FPS,
+                      "end_time_seconds": end / FPS,
+                      "stride_duration_seconds":
+                          stride_duration,
+                      "opposite_strike_count":
+                          len(opposite),
+                      "strike_sequence_valid":
+                          cycle_valid,
+                      "estimated_foot_off_frame":
+                          off_frame,
+                      "estimated_stance_seconds":
+                          stance,
+                      "estimated_swing_seconds":
+                          swing,
+                      "estimated_stance_percent":
+                          stance_pct,
+                      "estimated_swing_percent":
+                          swing_pct,
+                      "maximum_hip_extension_frame":
+                          hip_frame,
+                      "hip_extension_cycle_percent":
+                          hip_percent,
+                      "phase_status": phase_status,
+                      "verification_status":
+                          "preliminary_unverified"
+                  })
+
+                  if not cycle_valid:
+                      continue
+
+                  # ---------------------------
+                  # 5. NORMALIZE TO 0-100%
+                  # ---------------------------
+
+                  segment = angles[
+                      (angles["frame"] >= start)
+                      & (angles["frame"] <= end)
+                  ].copy()
+
+                  original_percent = (
+                      (segment["frame"].to_numpy() - start)
+                      / (end - start)
+                  ) * 100
+
+                  side_columns = [
+                      c for c in angle_columns
+                      if side in c
+                  ]
+
+                  if not side_columns:
+                      raise ValueError(
+                          f"No angle columns for {side}"
+                      )
+
+                  for column in side_columns:
+
+                      values = segment[column].to_numpy(
+                          dtype=float
+                      )
+
+                      if not np.isfinite(values).all():
+                          print(
+                              "Skipping nonfinite angle data:",
+                              cycle_id,
+                              column
+                          )
+                          continue
+
+                      normalized = np.interp(
+                          percent_grid,
+                          original_percent,
+                          values
+                      )
+
+                      for pct, value in zip(
+                          percent_grid,
+                          normalized
+                      ):
+
+                          normalized_rows.append({
+                              "cycle_id": cycle_id,
+                              "side": side,
+                              "gait_cycle_percent": pct,
+                              "angle_name": column,
+                              "angle_deg": value
+                          })
+
+          cycles = pd.DataFrame(cycle_rows)
+
+          normalized = pd.DataFrame(normalized_rows)
+
+          if cycles.empty or normalized.empty:
+              raise ValueError(
+                  "No usable gait cycles or normalized angles"
+              )
+
+          # -----------------------------------
+          # 6. MEAN AND STANDARD DEVIATION
+          # -----------------------------------
+
+          mean_curves = normalized.groupby(
+              [
+                  "side",
+                  "angle_name",
+                  "gait_cycle_percent"
+              ]
+          )["angle_deg"].agg(
+              mean_angle_deg="mean",
+              sd_angle_deg="std",
+              minimum_angle_deg="min",
+              maximum_angle_deg="max",
+              cycle_count="count"
+          ).reset_index()
+
+          valid_cycles = cycles[
+              cycles["strike_sequence_valid"]
+          ].copy()
+
+          metrics = [
+              "stride_duration_seconds",
+              "estimated_stance_seconds",
+              "estimated_swing_seconds",
+              "estimated_stance_percent",
+              "estimated_swing_percent",
+              "hip_extension_cycle_percent"
+          ]
+
+          statistics_rows = []
+
+          for side in ["left", "right"]:
+
+              subset = valid_cycles[
+                  valid_cycles["side"] == side
+              ]
+
+              for metric in metrics:
+
+                  values = subset[metric].dropna()
+
+                  statistics_rows.append({
+                      "side": side,
+                      "measurement": metric,
+                      "sample_count": len(values),
+                      "mean": values.mean(),
+                      "standard_deviation": values.std(),
+                      "minimum": values.min(),
+                      "maximum": values.max()
+                  })
+
+          statistics = pd.DataFrame(statistics_rows)
+
+          comparison = statistics.pivot(
+              index="measurement",
+              columns="side",
+              values="mean"
+          ).reset_index()
+
+          comparison["right_minus_left"] = (
+              comparison["right"] - comparison["left"]
+          )
+
+          # -----------------------------------
+          # 7. NORMALIZED ANGLE GRAPHS
+          # -----------------------------------
+
+          colors = {
+              "left": "royalblue",
+              "right": "firebrick"
+          }
+
+          for joint in ["hip", "knee"]:
+
+              joint_data = mean_curves[
+                  mean_curves["angle_name"].str.contains(joint)
+              ]
+
+              if joint_data.empty:
+                  continue
+
+              fig, ax = plt.subplots(figsize=(12, 6))
+
+              for (side, name), group in joint_data.groupby(
+                  ["side", "angle_name"]
+              ):
+
+                  group = group.sort_values(
+                      "gait_cycle_percent"
+                  )
+
+                  x = group[
+                      "gait_cycle_percent"
+                  ].to_numpy(dtype=float)
+
+                  mean = group[
+                      "mean_angle_deg"
+                  ].to_numpy(dtype=float)
+
+                  sd = group[
+                      "sd_angle_deg"
+                  ].to_numpy(dtype=float)
+
+                  label = (
+                      f"{name} "
+                      f"(n={int(group['cycle_count'].max())})"
+                  )
+
+                  ax.plot(
+                      x,
+                      mean,
+                      color=colors[side],
+                      linewidth=2.2,
+                      label=label
+                  )
+
+                  ax.fill_between(
+                      x,
+                      mean - sd,
+                      mean + sd,
+                      color=colors[side],
+                      alpha=0.15
+                  )
+
+              ax.set_title(
+                  f"Project 2: Normalized {joint.title()} Angles"
+              )
+
+              ax.set_xlabel("Gait cycle (%)")
+              ax.set_ylabel("Estimated joint angle (degrees)")
+              ax.set_xlim(0, 100)
+              ax.set_xticks(np.arange(0, 101, 10))
+              ax.grid(alpha=0.25)
+              ax.legend(fontsize=8)
+
+              fig.text(
+                  0.5,
+                  0.01,
+                  "Mean ± SD | Preliminary, unverified gait events",
+                  ha="center",
+                  fontsize=9
+              )
+
+              fig.tight_layout(rect=[0, 0.04, 1, 1])
+
+              fig.savefig(
+                  graphs / f"normalized_{joint}_angles.png",
+                  dpi=300
+              )
+
+              plt.close(fig)
+
+          # -----------------------------------
+          # 8. STRIDE DURATION GRAPH
+          # -----------------------------------
+
+          fig, ax = plt.subplots(figsize=(12, 6))
+
+          for side in ["left", "right"]:
+
+              subset = valid_cycles[
+                  valid_cycles["side"] == side
+              ]
+
+              ax.plot(
+                  subset["cycle_number"],
+                  subset["stride_duration_seconds"],
+                  marker="o",
+                  color=colors[side],
+                  label=side.title()
+              )
+
+          ax.set_title("Project 2: Estimated Stride Duration")
+          ax.set_xlabel("Gait cycle number within side")
+          ax.set_ylabel("Stride duration (seconds)")
+          ax.grid(alpha=0.25)
+          ax.legend()
+
+          fig.tight_layout()
+
+          fig.savefig(
+              graphs / "stride_duration.png",
+              dpi=300
+          )
+
+          plt.close(fig)
+
+          # -----------------------------------
+          # 9. STANCE AND SWING GRAPH
+          # -----------------------------------
+
+          phase_cycles = valid_cycles.dropna(
+              subset=[
+                  "estimated_stance_percent",
+                  "estimated_swing_percent"
+              ]
+          )
+
+          if not phase_cycles.empty:
+
+              phase_means = phase_cycles.groupby(
+                  "side"
+              )[
+                  [
+                      "estimated_stance_percent",
+                      "estimated_swing_percent"
+                  ]
+              ].mean()
+
+              fig, ax = plt.subplots(figsize=(9, 6))
+
+              ax.bar(
+                  phase_means.index,
+                  phase_means["estimated_stance_percent"],
+                  label="Estimated stance",
+                  color="steelblue"
+              )
+
+              ax.bar(
+                  phase_means.index,
+                  phase_means["estimated_swing_percent"],
+                  bottom=phase_means[
+                      "estimated_stance_percent"
+                  ],
+                  label="Estimated swing",
+                  color="lightcoral"
+              )
+
+              ax.set_ylim(0, 100)
+              ax.set_ylabel("Gait cycle (%)")
+              ax.set_title(
+                  "Project 2: Estimated Gait Phase Distribution"
+              )
+
+              ax.legend()
+
+              fig.text(
+                  0.5,
+                  0.01,
+                  "Proxy estimates only; ground contact not verified",
+                  ha="center",
+                  fontsize=9
+              )
+
+              fig.tight_layout(rect=[0, 0.04, 1, 1])
+
+              fig.savefig(
+                  graphs / "stance_swing_distribution.png",
+                  dpi=300
+              )
+
+              plt.close(fig)
+
+          # -----------------------------------
+          # 10. CADENCE GRAPH
+          # -----------------------------------
+
+          fig, ax = plt.subplots(figsize=(12, 6))
+
+          ax.plot(
+              steps["step_number"],
+              steps["estimated_cadence_steps_per_min"],
+              marker="o",
+              color="purple"
+          )
+
+          ax.set_title("Project 2: Estimated Step Cadence")
+          ax.set_xlabel("Step interval number")
+          ax.set_ylabel("Estimated steps per minute")
+          ax.grid(alpha=0.25)
+
+          fig.tight_layout()
+
+          fig.savefig(
+              graphs / "estimated_cadence.png",
+              dpi=300
+          )
+
+          plt.close(fig)
+
+          # -----------------------------------
+          # 11. PROJECT SUMMARY
+          # -----------------------------------
+
+          valid_steps = steps[
+              steps["alternating_sides"]
+          ]
+
+          mean_step = valid_steps[
+              "step_duration_seconds"
+          ].mean()
+
+          cadence = (
+              60 / mean_step
+              if pd.notna(mean_step) and mean_step > 0
+              else np.nan
+          )
+
+          overview = pd.DataFrame({
+              "measurement": [
+                  "Video frames",
+                  "Frames per second",
+                  "Foot strike candidates",
+                  "Step intervals",
+                  "Alternating step intervals",
+                  "Complete candidate gait cycles",
+                  "Left candidate gait cycles",
+                  "Right candidate gait cycles",
+                  "Cycles passing strike sequence check",
+                  "Cycles with usable foot-off estimates",
+                  "Cycles excluded from phase calculations",
+                  "Mean estimated step duration (s)",
+                  "Estimated cadence (steps/min)",
+                  "Normalized points per angle per cycle"
+              ],
+              "value": [
+                  TOTAL_FRAMES,
+                  FPS,
+                  len(strikes),
+                  len(steps),
+                  len(valid_steps),
+                  len(cycles),
+                  int((cycles["side"] == "left").sum()),
+                  int((cycles["side"] == "right").sum()),
+                  len(valid_cycles),
+                  len(phase_cycles),
+                  len(cycles) - len(phase_cycles),
+                  mean_step,
+                  cadence,
+                  101
+              ]
+          })
+
+          notes = pd.DataFrame({
+              "research_notes": [
+                  "Project 2 only.",
+                  "All gait events remain preliminary.",
+                  "A gait cycle is defined by consecutive same-side strike candidates.",
+                  "One opposite-side strike is required for the sequence check.",
+                  "Missing or flagged foot-off estimates are excluded.",
+                  "Foot-off must fall strictly between consecutive same-side strikes.",
+                  "Foot-off proxy screening does not confirm actual ground contact.",
+                  "No missing event times were invented.",
+                  "Gait cycles are normalized using linear interpolation.",
+                  "101 normalized points do not increase original video resolution.",
+                  "Original video sampling interval is 0.04 seconds.",
+                  "Standard deviations describe variation between candidate cycles.",
+                  "Repeated cycles are from one recording, not independent participants.",
+                  "Joint angles are markerless estimates and not clinically validated.",
+                  "Cadence assumes consecutive alternating candidates represent steps.",
+                  "Cadence reflects video playback timing; recording speed must be verified.",
+                  "Manual verification is required before definitive scientific conclusions."
+              ]
+          })
+
+          sources = pd.read_csv("source_runs.csv")
+
+          # -----------------------------------
+          # 12. EXPORT RESULTS
+          # -----------------------------------
+
+          tables = {
+              "Overview": overview,
+              "Gait Cycles": cycles,
+              "Step Intervals": steps,
+              "Descriptive Statistics": statistics,
+              "Left Right Comparison": comparison,
+              "Normalized Angles": normalized,
+              "Mean Angle Curves": mean_curves,
+              "Research Notes": notes,
+              "Source Runs": sources
+          }
+
+          for name, table in tables.items():
+
+              filename = (
+                  name.lower().replace(" ", "_")
+                  + "_project_2.csv"
+              )
+
+              table.to_csv(
+                  output / filename,
+                  index=False
+              )
+
+          excel_path = (
+              output / "gait_cycle_analysis_project_2.xlsx"
+          )
+
+          with pd.ExcelWriter(
+              excel_path,
+              engine="openpyxl"
+          ) as writer:
+
+              for name, table in tables.items():
+
+                  table.to_excel(
+                      writer,
+                      sheet_name=name,
+                      index=False
+                  )
+
+              for ws in writer.book.worksheets:
+
+                  ws.freeze_panes = "A2"
+                  ws.auto_filter.ref = ws.dimensions
+
+                  for cell in ws[1]:
+
+                      cell.font = Font(
+                          bold=True,
+                          color="FFFFFF"
+                      )
+
+                      cell.fill = PatternFill(
+                          "solid",
+                          fgColor="17365D"
+                      )
+
+                  for column in ws.columns:
+
+                      letter = get_column_letter(
+                          column[0].column
+                      )
+
+                      width = max(
+                          len(str(cell.value))
+                          if cell.value is not None
+                          else 0
+                          for cell in column
+                      )
+
+                      ws.column_dimensions[letter].width = min(
+                          max(width + 3, 14),
+                          100
+                      )
+
+          print("PROJECT 2 GAIT CYCLE ANALYSIS")
+          print(overview.to_string(index=False))
+          print("Normalized records:", len(normalized))
+          print("Workbook:", excel_path)
+          print("Graphs:", list(graphs.glob("*.png")))
+          print("All results remain preliminary.")
+
+          PY
+
+      - name: Upload gait cycle analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-gait-cycle-analysis
+          path: project_2_gait_analysis/
+          if-no-files-found: error
