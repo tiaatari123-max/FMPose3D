@@ -1,0 +1,454 @@
+
+name: Quality Control Gait Events Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  quality-control:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install pandas numpy openpyxl matplotlib
+
+      - name: Download Project 2 gait cycle results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          run_id=$(gh run list \
+            --workflow "Gait Cycle Analysis Project 2" \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "No successful gait cycle analysis run found"
+            exit 1
+          fi
+
+          mkdir -p inputs
+
+          gh run download "$run_id" \
+            --name running-project-2-gait-cycle-analysis \
+            --dir inputs
+
+          echo "$run_id" > inputs/source_run.txt
+
+      - name: Perform gait event quality control
+        run: |
+          python <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          import numpy as np
+          import matplotlib
+
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          FPS = 25
+          TOTAL_FRAMES = 484
+
+          output = Path("project_2_quality_control")
+          output.mkdir(exist_ok=True)
+
+          files = list(
+              Path("inputs").rglob(
+                  "gait_cycles_project_2.csv"
+              )
+          )
+
+          if len(files) != 1:
+              raise ValueError(
+                  "Cannot uniquely identify gait cycle CSV"
+              )
+
+          cycles = pd.read_csv(files[0])
+
+          required = {
+              "cycle_id",
+              "side",
+              "start_frame",
+              "end_frame",
+              "estimated_foot_off_frame",
+              "maximum_hip_extension_frame"
+          }
+
+          if not required.issubset(cycles.columns):
+              raise ValueError(
+                  f"Missing columns: "
+                  f"{required - set(cycles.columns)}"
+              )
+
+          cycles["side"] = (
+              cycles["side"]
+              .astype(str)
+              .str.strip()
+              .str.lower()
+          )
+
+          if not cycles["side"].isin(
+              ["left", "right"]
+          ).all():
+              raise ValueError("Invalid side labels")
+
+          for col in ["start_frame", "end_frame"]:
+              cycles[col] = pd.to_numeric(
+                  cycles[col], errors="raise"
+              )
+
+              if (
+                  not cycles[col].between(
+                      0, TOTAL_FRAMES - 1
+                  ).all()
+                  or (cycles[col] % 1 != 0).any()
+              ):
+                  raise ValueError(
+                      f"Invalid frame values in {col}"
+                  )
+
+          if (
+              cycles["end_frame"]
+              <= cycles["start_frame"]
+          ).any():
+              raise ValueError("Invalid cycle boundaries")
+
+          strikes = pd.concat([
+              cycles[["side", "start_frame"]].rename(
+                  columns={"start_frame": "frame"}
+              ),
+              cycles[["side", "end_frame"]].rename(
+                  columns={"end_frame": "frame"}
+              )
+          ]).drop_duplicates()
+
+          results = []
+
+          for _, cycle in cycles.iterrows():
+
+              side = cycle["side"]
+              start = int(cycle["start_frame"])
+              end = int(cycle["end_frame"])
+
+              foot_off = pd.to_numeric(
+                  cycle["estimated_foot_off_frame"],
+                  errors="coerce"
+              )
+
+              hip_extension = pd.to_numeric(
+                  cycle["maximum_hip_extension_frame"],
+                  errors="coerce"
+              )
+
+              opposite = strikes[
+                  (strikes["side"] != side)
+                  & (strikes["frame"] > start)
+                  & (strikes["frame"] < end)
+              ]
+
+              opposite_frame = np.nan
+              flight_gap = np.nan
+              stance_percent = np.nan
+              extension_to_off = np.nan
+
+              if len(opposite) == 1:
+                  opposite_frame = int(
+                      opposite.iloc[0]["frame"]
+                  )
+
+              if pd.notna(foot_off):
+
+                  stance_percent = (
+                      (foot_off - start)
+                      / (end - start) * 100
+                  )
+
+                  if pd.notna(opposite_frame):
+                      flight_gap = (
+                          opposite_frame - foot_off
+                      )
+
+                  if pd.notna(hip_extension):
+                      extension_to_off = (
+                          foot_off - hip_extension
+                      )
+
+              if len(opposite) != 1:
+                  status = "invalid_strike_sequence"
+
+              elif pd.isna(foot_off):
+                  status = "missing_foot_off"
+
+              elif (
+                  foot_off % 1 != 0
+                  or not start < foot_off < end
+              ):
+                  status = "invalid_foot_off_frame"
+
+              elif flight_gap < 0:
+                  status = "potential_double_support"
+
+              elif flight_gap == 0:
+                  status = "no_detectable_flight_gap"
+
+              else:
+                  status = "flight_sequence_consistent"
+
+              results.append({
+                  "cycle_id": cycle["cycle_id"],
+                  "side": side,
+                  "start_frame": start,
+                  "end_frame": end,
+                  "opposite_strike_count": len(opposite),
+                  "opposite_strike_frame": opposite_frame,
+                  "estimated_foot_off_frame": foot_off,
+                  "maximum_hip_extension_frame": hip_extension,
+                  "flight_gap_frames": flight_gap,
+                  "flight_gap_playback_seconds":
+                      flight_gap / FPS,
+                  "estimated_stance_percent":
+                      stance_percent,
+                  "hip_extension_to_foot_off_frames":
+                      extension_to_off,
+                  "quality_control_status": status,
+                  "verification_status":
+                      "preliminary_unverified"
+              })
+
+          qc = pd.DataFrame(results)
+
+          summary = (
+              qc.groupby([
+                  "side",
+                  "quality_control_status"
+              ])
+              .size()
+              .reset_index(name="cycle_count")
+          )
+
+          overview = pd.DataFrame({
+              "measurement": [
+                  "total_candidate_cycles",
+                  "left_cycles",
+                  "right_cycles",
+                  "flight_sequence_consistent",
+                  "potential_double_support",
+                  "no_detectable_flight_gap",
+                  "missing_foot_off",
+                  "invalid_foot_off_frame",
+                  "invalid_strike_sequence"
+              ],
+              "value": [
+                  len(qc),
+                  (qc["side"] == "left").sum(),
+                  (qc["side"] == "right").sum(),
+                  (
+                      qc["quality_control_status"]
+                      == "flight_sequence_consistent"
+                  ).sum(),
+                  (
+                      qc["quality_control_status"]
+                      == "potential_double_support"
+                  ).sum(),
+                  (
+                      qc["quality_control_status"]
+                      == "no_detectable_flight_gap"
+                  ).sum(),
+                  (
+                      qc["quality_control_status"]
+                      == "missing_foot_off"
+                  ).sum(),
+                  (
+                      qc["quality_control_status"]
+                      == "invalid_foot_off_frame"
+                  ).sum(),
+                  (
+                      qc["quality_control_status"]
+                      == "invalid_strike_sequence"
+                  ).sum()
+              ]
+          })
+
+          notes = pd.DataFrame({
+              "research_notes": [
+                  "Project 2 only.",
+                  "Original measurements are preserved.",
+                  "Source video is already in slow motion.",
+                  "Absolute real-time durations are unknown.",
+                  "Positive flight gap means estimated foot-off "
+                  "precedes the opposite foot strike.",
+                  "Negative flight gap indicates potential "
+                  "double-support overlap.",
+                  "Zero gap may reflect limited frame resolution.",
+                  "Sequence consistency does not establish "
+                  "biomechanical validity.",
+                  "Foot-strike and foot-off events remain unverified.",
+                  "Missing estimates are not imputed.",
+                  "No measurements are artificially corrected.",
+                  "Source gait cycle run: " +
+                  Path("inputs/source_run.txt").read_text().strip()
+              ]
+          })
+
+          qc.to_csv(
+              output / "gait_event_quality_control_project_2.csv",
+              index=False
+          )
+
+          summary.to_csv(
+              output / "quality_control_summary_project_2.csv",
+              index=False
+          )
+
+          overview.to_csv(
+              output / "quality_control_overview_project_2.csv",
+              index=False
+          )
+
+          with pd.ExcelWriter(
+              output / "gait_event_quality_control_project_2.xlsx",
+              engine="openpyxl"
+          ) as writer:
+
+              overview.to_excel(
+                  writer,
+                  sheet_name="Overview",
+                  index=False
+              )
+
+              qc.to_excel(
+                  writer,
+                  sheet_name="Cycle Quality Control",
+                  index=False
+              )
+
+              summary.to_excel(
+                  writer,
+                  sheet_name="Summary",
+                  index=False
+              )
+
+              notes.to_excel(
+                  writer,
+                  sheet_name="Research Notes",
+                  index=False
+              )
+
+              for sheet in writer.book.worksheets:
+                  sheet.freeze_panes = "A2"
+                  sheet.auto_filter.ref = sheet.dimensions
+
+                  for column in sheet.columns:
+                      width = max(
+                          len(str(cell.value or ""))
+                          for cell in column
+                      )
+
+                      sheet.column_dimensions[
+                          column[0].column_letter
+                      ].width = min(width + 3, 85)
+
+          valid = qc[
+              qc["flight_gap_frames"].notna()
+              & (
+                  qc["quality_control_status"]
+                  != "invalid_foot_off_frame"
+              )
+          ]
+
+          fig, ax = plt.subplots(figsize=(13, 6))
+
+          colors = [
+              "royalblue" if s == "left"
+              else "firebrick"
+              for s in valid["side"]
+          ]
+
+          ax.bar(
+              valid["cycle_id"],
+              valid["flight_gap_frames"],
+              color=colors
+          )
+
+          ax.axhline(
+              0,
+              color="black",
+              linestyle="--"
+          )
+
+          ax.set_title(
+              "Project 2: Estimated Flight Gap Quality Control"
+          )
+
+          ax.set_ylabel(
+              "Opposite strike minus foot-off (frames)"
+          )
+
+          ax.set_xlabel("Candidate gait cycle")
+
+          ax.tick_params(
+              axis="x",
+              rotation=60
+          )
+
+          from matplotlib.patches import Patch
+
+          ax.legend(handles=[
+              Patch(color="royalblue", label="Left"),
+              Patch(color="firebrick", label="Right")
+          ])
+
+          ax.grid(
+              axis="y",
+              alpha=0.25
+          )
+
+          fig.text(
+              0.5, 0.01,
+              "Negative values indicate potential overlap. "
+              "Preliminary unverified estimates.",
+              ha="center",
+              fontsize=10
+          )
+
+          fig.tight_layout(
+              rect=[0, 0.05, 1, 1]
+          )
+
+          fig.savefig(
+              output / "flight_gap_quality_control.png",
+              dpi=300
+          )
+
+          plt.close(fig)
+
+          print("PROJECT 2 QUALITY CONTROL")
+          print(overview.to_string(index=False))
+          print(summary.to_string(index=False))
+          print("Original data preserved.")
+          print("All events remain preliminary.")
+
+          PY
+
+      - name: Upload quality control results
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-quality-control
+          path: project_2_quality_control/
+          if-no-files-found: error
