@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
 
           run_id=$(gh run list \
-            --workflow "Gait Cycle Analysis Project 2" \
+            --workflow "Analyze Gait Cycles Project 2" \
             --branch main \
             --status success \
             --limit 1 \
