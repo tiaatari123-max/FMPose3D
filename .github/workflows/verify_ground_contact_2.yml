@@ -1,0 +1,151 @@
+
+name: Verify Ground Contact Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-ground-contact:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install opencv-python-headless numpy matplotlib pandas
+
+      - name: Generate ground contact review sheets
+        run: |
+          python <<'PY'
+          import cv2
+          import os
+          import math
+          import pandas as pd
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          video_path = "research/running_kinematics_2/running_2_github.mp4"
+          output = "ground_contact_review_2"
+          os.makedirs(output, exist_ok=True)
+
+          cap = cv2.VideoCapture(video_path)
+
+          if not cap.isOpened():
+              raise RuntimeError("Could not open Project 2 video")
+
+          fps = cap.get(cv2.CAP_PROP_FPS)
+          frames = []
+
+          while True:
+              success, frame = cap.read()
+              if not success:
+                  break
+              frames.append(frame)
+
+          cap.release()
+
+          if len(frames) != 484:
+              raise RuntimeError(
+                  f"Expected 484 frames, found {len(frames)}"
+              )
+
+          print(f"Frames extracted: {len(frames)}")
+          print(f"Playback FPS: {fps}")
+
+          sheet_size = 20
+
+          for start in range(0, len(frames), sheet_size):
+              end = min(start + sheet_size, len(frames))
+              count = end - start
+              rows = math.ceil(count / 4)
+
+              fig, axes = plt.subplots(
+                  rows, 4,
+                  figsize=(20, rows * 3),
+                  squeeze=False
+              )
+
+              for ax in axes.flat:
+                  ax.axis("off")
+
+              for index, frame_number in enumerate(range(start, end)):
+                  frame = frames[frame_number]
+                  h, w = frame.shape[:2]
+
+                  # Broad lower-body crop.
+                  # Retain the full horizontal field of view.
+                  crop = frame[int(h * 0.40):h, 0:w]
+
+                  rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+
+                  ax = axes.flat[index]
+                  ax.imshow(rgb)
+                  ax.set_title(
+                      f"Frame {frame_number} | "
+                      f"Playback {frame_number / fps:.2f} s",
+                      fontsize=11
+                  )
+
+              fig.suptitle(
+                  f"Project 2: Ground Contact Review\n"
+                  f"Frames {start}–{end - 1}",
+                  fontsize=18
+              )
+
+              plt.tight_layout(rect=[0, 0, 1, 0.94])
+
+              filename = (
+                  f"ground_contact_frames_"
+                  f"{start:03d}_{end - 1:03d}.png"
+              )
+
+              fig.savefig(
+                  os.path.join(output, filename),
+                  dpi=180
+              )
+
+              plt.close(fig)
+
+          review = pd.DataFrame({
+              "frame": range(len(frames)),
+              "playback_seconds": [
+                  i / fps for i in range(len(frames))
+              ],
+              "left_foot_contact": "",
+              "right_foot_contact": "",
+              "observed_event": "",
+              "confidence": "",
+              "review_notes": ""
+          })
+
+          review.to_csv(
+              os.path.join(
+                  output,
+                  "manual_ground_contact_review_project_2.csv"
+              ),
+              index=False
+          )
+
+          print("Ground contact review sheets generated.")
+          print("Manual review template generated.")
+          print("All events remain unverified.")
+          print("Timing represents slow-motion playback.")
+
+          PY
+
+      - name: Upload ground contact review
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-ground-contact-review
+          path: ground_contact_review_2/
