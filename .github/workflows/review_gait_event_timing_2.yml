@@ -1,0 +1,235 @@
+name: Review Gait Event Timing Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review-gait-timing:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install opencv-python-headless matplotlib pandas numpy
+
+      - name: Generate gait event review images
+        run: |
+          python <<'PY'
+          from pathlib import Path
+          import cv2
+          import pandas as pd
+          import matplotlib
+
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+
+          video_path = Path(
+              "research/running_kinematics_2/"
+              "running_2_github.mp4"
+          )
+
+          output = Path("project_2_timing_review")
+          output.mkdir(exist_ok=True)
+
+          if not video_path.exists():
+              raise FileNotFoundError(video_path)
+
+          cap = cv2.VideoCapture(str(video_path))
+
+          if not cap.isOpened():
+              raise RuntimeError("Cannot open Project 2 video")
+
+          fps = cap.get(cv2.CAP_PROP_FPS)
+          total_frames = int(
+              cap.get(cv2.CAP_PROP_FRAME_COUNT)
+          )
+
+          if abs(fps - 25) > 0.1:
+              raise ValueError(f"Unexpected FPS: {fps}")
+
+          if total_frames != 484:
+              raise ValueError(
+                  f"Unexpected frame count: {total_frames}"
+              )
+
+          events = [
+              ("left_01", "left", 57, 59),
+              ("left_03", "left", 133, 136),
+              ("left_10", "left", 397, 401),
+              ("right_03", "right", 116, 117),
+              ("right_04", "right", 152, 156),
+              ("right_06", "right", 227, None)
+          ]
+
+          windows = {}
+
+          for cycle, side, strike, foot_off in events:
+              start = max(0, strike - 8)
+
+              end = min(
+                  total_frames - 1,
+                  max(strike, foot_off or strike) + 8
+              )
+
+              windows[cycle] = (start, end)
+
+          required_frames = set()
+
+          for start, end in windows.values():
+              required_frames.update(
+                  range(start, end + 1)
+              )
+
+          frames = {}
+          frame_number = 0
+
+          while True:
+              success, image = cap.read()
+
+              if not success:
+                  break
+
+              if frame_number in required_frames:
+                  frames[frame_number] = cv2.cvtColor(
+                      image, cv2.COLOR_BGR2RGB
+                  )
+
+              frame_number += 1
+
+          cap.release()
+
+          if frame_number != total_frames:
+              raise RuntimeError("Incomplete video decoding")
+
+          if not required_frames.issubset(frames):
+              raise RuntimeError("Required frames missing")
+
+          review_records = []
+
+          for cycle, side, strike, foot_off in events:
+
+              opposite = (
+                  "right" if side == "left" else "left"
+              )
+
+              start, end = windows[cycle]
+
+              review_frames = list(
+                  range(start, end + 1)
+              )
+
+              fig, axes = plt.subplots(
+                  5, 5,
+                  figsize=(25, 16)
+              )
+
+              axes = axes.flatten()
+
+              for ax in axes:
+                  ax.axis("off")
+
+              for ax, number in zip(
+                  axes, review_frames
+              ):
+
+                  ax.imshow(frames[number])
+
+                  title = (
+                      f"Frame {number}\n"
+                      f"Playback: {number / fps:.2f} s"
+                  )
+
+                  color = "black"
+
+                  if number == strike:
+                      title += (
+                          f"\nEstimated {opposite} strike"
+                      )
+                      color = "red"
+
+                  if number == foot_off:
+                      title += (
+                          f"\nEstimated {side} foot-off"
+                      )
+                      color = "blue"
+
+                  ax.set_title(
+                      title,
+                      color=color,
+                      fontsize=11,
+                      fontweight="bold"
+                  )
+
+              fig.suptitle(
+                  f"Project 2: {cycle}\n"
+                  f"Review {side} foot-off and "
+                  f"{opposite} foot strike",
+                  fontsize=20,
+                  fontweight="bold"
+              )
+
+              plt.tight_layout(
+                  rect=[0, 0, 1, 0.93]
+              )
+
+              fig.savefig(
+                  output / f"{cycle}_timing_review.png",
+                  dpi=180,
+                  bbox_inches="tight"
+              )
+
+              plt.close(fig)
+
+              review_records.append({
+                  "cycle_id": cycle,
+                  "foot_off_side": side,
+                  "opposite_strike_side": opposite,
+                  "estimated_opposite_strike_frame": strike,
+                  "estimated_foot_off_frame": foot_off,
+                  "review_start_frame": start,
+                  "review_end_frame": end,
+                  "observed_last_contact_frame": None,
+                  "observed_first_airborne_frame": None,
+                  "observed_opposite_strike_frame": None,
+                  "verification_status": "pending_review",
+                  "confidence": None,
+                  "notes": None
+              })
+
+          results = pd.DataFrame(review_records)
+
+          results.to_csv(
+              output / "timing_review_project_2.csv",
+              index=False
+          )
+
+          print("PROJECT 2 TIMING REVIEW")
+          print(f"Video frames: {total_frames}")
+          print(f"Playback FPS: {fps}")
+          print(f"Review events: {len(results)}")
+          print("Six review images generated.")
+          print("Original event estimates unchanged.")
+          print("Manual verification required.")
+
+          PY
+
+      - name: Upload timing review
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-timing-review
+          path: project_2_timing_review/
+          if-no-files-found: error
