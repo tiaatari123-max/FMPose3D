@@ -1,0 +1,127 @@
+name: Consolidate Research Results Project 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  consolidate-results:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download existing Project 2 results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          mkdir -p project_2_research_package
+
+          REPORT="project_2_research_package/download_report.txt"
+          echo "Project 2 Research Package" > "$REPORT"
+
+          workflows=(
+            "extract_running_kinematics_2.yml"
+            "calculate_joint_angles_2.yml"
+            "calculate_signed_joint_angles_2.yml"
+            "filter_joint_angles_2.yml"
+            "animate_running_2.yml"
+            "generate_graphs_2.yml"
+            "combine_gait_events_2.yml"
+            "analyze_gait_cycles_2.yml"
+            "quality_control_gait_events_2.yml"
+            "review_gait_event_timing_2.yml"
+            "verify_ground_contact_2.yml"
+          )
+
+          for workflow in "${workflows[@]}"; do
+            echo "Processing $workflow"
+
+            folder="${workflow%.yml}"
+
+            run_id=$(gh run list \
+              --workflow "$workflow" \
+              --branch main \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // empty') || run_id=""
+
+            if [ -z "$run_id" ]; then
+              echo "$workflow: No successful run found" >> "$REPORT"
+              continue
+            fi
+
+            destination="project_2_research_package/$folder"
+            mkdir -p "$destination"
+
+            if gh run download "$run_id" --dir "$destination"; then
+              echo "$workflow: Downloaded from run $run_id" >> "$REPORT"
+            else
+              echo "$workflow: Download failed or artifact expired; run $run_id" >> "$REPORT"
+            fi
+          done
+
+      - name: Create research limitations document
+        run: |
+          cat > project_2_research_package/RESEARCH_NOTES.md <<'EOF'
+          # Running Biomechanics Research - Project 2
+
+          ## Dataset
+          - Total video frames: 484
+          - Playback frame rate: 25 fps
+          - Pose estimation model: FMPose3D
+          - Skeleton: 17 joints
+          - Total coordinate records: 8,228
+
+          ## Preliminary gait analysis
+          - Candidate foot strikes: 25
+          - Complete candidate gait cycles: 23
+          - Left cycles: 11
+          - Right cycles: 12
+          - Available preliminary foot-off estimates: 19
+          - Missing foot-off estimates: 4
+
+          ## Quality control
+          - Potential double-support cycles: 19
+          - Flight-sequence-consistent cycles: 0
+          - Invalid strike sequences: 0
+
+          ## Research limitations
+          - The source video is already in slow motion.
+          - Playback timing does not represent confirmed real-world timing.
+          - Cadence and absolute temporal measurements require the original
+            recording frame rate or confirmed slowdown factor.
+          - Joint coordinates are monocular 3D pose estimates.
+          - Joint angles are model-derived estimates.
+          - Signed angles depend on coordinate and anatomical conventions.
+          - Foot-strike and foot-off events remain preliminary.
+          - Potential double support may reflect event detection errors.
+          - Stance, swing and flight measurements require further verification.
+          - Maximum hip extension events are model-derived estimates.
+          - Ground contact cannot be confirmed from ankle coordinates alone.
+          - Results are intended for exploratory biomechanical research.
+          - Clinical accuracy has not been established.
+
+          ## Project organization
+          - This package contains existing Project 2 outputs.
+          - No original Project 1 files are modified.
+          - No pose estimation or kinematic analysis is repeated.
+          - Consult download_report.txt for artifact availability and run IDs.
+          - Outputs from different runs may require provenance checks
+            before being combined in a final scientific analysis.
+          EOF
+
+      - name: Display download report
+        run: |
+          cat project_2_research_package/download_report.txt
+
+      - name: Upload consolidated research package
+        uses: actions/upload-artifact@v4
+        with:
+          name: running-project-2-consolidated-research
+          path: project_2_research_package/
+          retention-days: 90
